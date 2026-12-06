@@ -290,6 +290,12 @@ namespace ProceduralTerrain
             ("chainlaunchup", 0f),  // projectile INITIAL upward velocity (units of horizontal speed): >0 lobs the arc UP then it apexes and descends STEEPLY (a thrown-rope/flying-buttress arch that hits the ground at a sharp angle), instead of a flat launch that only meets the ground shallowly
             ("chaintaper",    1f),  // radius multiplier at the END of the chain (1 = no taper, uniform tube; 0.2 = thins to 20% at the tip). Keyed on progress-from-ROOT so BRANCHES inherit the thinning (a fork continues getting thinner from where it peeled off, not reset to full)
             ("canalmeander",  0f),  // routed-canal (chainroute) tube: lateral snake amplitude as a fraction of radius (0 = straight centreline, dead-smooth bore; 0.7 = lazy horizontal wander). Per-mode so plains/swamp sewers stay straight unless opted in
+            // ── Path source (macro features along a registered path) — select the IPathSource the per-zone stamp block consumes ──
+            ("pathsource",    0f),  // 0 = legacy (hashed walk, or corridor route if chainroute>0). 1 = caldera (graph-free parametric loop source; no corridorgraph needed). Future: more registered sources.
+            ("calderaspacing",1500f),// caldera SITE lattice spacing (world units) — one caldera per cell, jittered. Lower = more calderas.
+            ("calderarad",    150f),// caldera ring radius (MAX of the per-site roll)
+            ("calderaradmin", 0f),  // MIN of the per-site radius roll (0 ⇒ fixed radius = calderarad; set e.g. 100 with calderarad 200 for a 100–200 roll)
+            ("calderawiggle", 0.12f),// organic radius wobble (fraction) so the ring isn't a perfect circle
         };
         protected override (string name, float def)[] ParamSpec => _spec;
         public override void BakeColumn(ref CarveBuffers cb, in BakeCellArgs args)
@@ -760,9 +766,9 @@ namespace ProceduralTerrain
         static DateTime _clientConfigLastWrite = DateTime.MinValue;
 
         // ── Pipeline ──────────────────────────────────────────────────────────────
-        static volatile ModeDefinition[] _pipeline = Array.Empty<ModeDefinition>();
+        internal static volatile ModeDefinition[] _pipeline = Array.Empty<ModeDefinition>();
         // _biomeParams[biome][pipelineIdx][paramIdx] — blendable params per biome per mode
-        static volatile Dictionary<Heightmap.Biome, float[][]> _biomeParams = new Dictionary<Heightmap.Biome, float[][]>();
+        internal static volatile Dictionary<Heightmap.Biome, float[][]> _biomeParams = new Dictionary<Heightmap.Biome, float[][]>();
         // Biome mask (OR of Heightmap.Biome flags) of biomes whose profile runs a mode that carves atriums
         // (surface_blobs atriumradius, param idx 56, > 0). Mirrors the carve's biomeMask so the nav/viz commands
         // surface only atriums the carve ACTUALLY emits — not Voronoi junctions in biomes with no sewer (e.g. BF).
@@ -777,6 +783,83 @@ namespace ProceduralTerrain
             }
             return mask;
         }
+
+        // ── Caldera debug overlay ─────────────────────────────────────────────────
+        // Draws the caldera CENTRE + RING directly off the path source, on the MAIN THREAD, every time the player
+        // changes 64m cell. Completely decoupled from carve/bake: works whether a zone is live-carved OR streamed
+        // from the bake (which never carves, so carve-time viz can't show). Uses overlay zone keys offset by a big
+        // constant so the carve's per-zone BeginZone never wipes these lines. Called from DebugVizRenderer.Update.
+        // Live CalderaHeightmap mode params straight from the pipeline — the SINGLE source of truth shared by the
+        // overlay, pt_gotocaldera and pt_calderamap so they never disagree on where sites are. CalderaHeightmap spec:
+        // 0=amplitude, 2=calderaspacing, 3=calderarad, 4=calderaradmin.
+        internal static bool TryGetCalderaParams(out float spacing, out float rad, out float radmin, out float wiggle, out int biomeMask)
+        {
+            spacing = 0f; rad = 0f; radmin = 0f; wiggle = 0f; biomeMask = 0;
+            foreach (var m in _pipeline)
+            {
+                if (m is not CalderaHeightmap) continue;
+                int mi = m.PipelineIndex; if (mi < 0) continue;
+                int mask = 0; float sp = 0f, rd = 0f, rm = 0f; bool found = false;
+                foreach (var kv in _biomeParams)
+                {
+                    var bp = kv.Value; if (bp == null || mi >= bp.Length || bp[mi] == null || bp[mi].Length < 5) continue;
+                    if (bp[mi][0] <= 0f) continue;                      // mode absent in this biome
+                    found = true; mask |= (int)kv.Key;
+                    sp = bp[mi][2]; rd = bp[mi][4]; rm = bp[mi][3];   // [3]=radmin, [4]=radmax; rad=max, radmin=min
+                }
+                if (found) { spacing = sp; rad = rd; radmin = rm; biomeMask = mask; return true; }
+            }
+            return false;
+        }
+
+        const int CalderaVizKeyOffset = 1_000_000;
+        static (int, int) _calderaVizLastCell = (int.MinValue, int.MinValue);
+        static readonly List<(int, int)> _calderaVizZones = new List<(int, int)>();
+        internal static void DrawCalderaOverlay()
+        {
+            if (!_debugViz) return;
+            var player = Player.m_localPlayer; var wg = WorldGenerator.instance;
+            if (player == null || wg == null) return;
+            var pos = player.transform.position;
+            var cell = (Mathf.FloorToInt(pos.x / 64f), Mathf.FloorToInt(pos.z / 64f));
+            if (cell == _calderaVizLastCell) return;                         // throttle: only refresh on cell change
+            _calderaVizLastCell = cell;
+
+            bool found = TryGetCalderaParams(out float spacing, out float rad, out float radmin, out float wiggle, out int biomeMask);
+
+            // clear last frame's overlay zones, then (if a caldera mode exists) redraw around the player
+            foreach (var z in _calderaVizZones) DebugViz.BeginZone(z.Item1, z.Item2);
+            _calderaVizZones.Clear();
+            DebugViz.Enabled = true;
+            if (DebugViz.Radius > 0f && DebugViz.Radius < 400f) DebugViz.Radius = 400f;   // don't cull the ring/centre
+            if (!found || spacing <= 0f) return;
+
+            var src = new CalderaPathSource(wg, spacing, radmin, rad, wiggle, biomeMask);
+            float scan = Mathf.Max(spacing * 1.5f, rad * 2f) + 256f;
+            var sites = new List<(Vector2 pos, float rad)>();
+            CalderaPathSource.SitesNear(new Vector2(pos.x, pos.z), scan, spacing, radmin, rad, wg, biomeMask, sites);
+            if (sites.Count == 0)   // too far from any caldera — fall back to the single nearest, so distance isn't a silent no-op
+            {
+                var all = new List<(Vector2 pos, float rad)>();
+                CalderaPathSource.SitesNear(Vector2.zero, 10500f, spacing, radmin, rad, wg, biomeMask, all);
+                var p2 = new Vector2(pos.x, pos.z); float bd = float.MaxValue; int bi2 = -1;
+                for (int i = 0; i < all.Count; i++) { float d = (all[i].pos - p2).sqrMagnitude; if (d < bd) { bd = d; bi2 = i; } }
+                if (bi2 >= 0) sites.Add(all[bi2]);
+            }
+            Log.LogWarning($"[PT-overlay] debugViz={_debugViz} pos=({pos.x:F0},{pos.z:F0}) biome={wg.GetBiome(pos.x, pos.z)} foundMode={found} spacing={spacing:F0} rad={rad:F0} mask={biomeMask} sites={sites.Count}" + (sites.Count > 0 ? $" nearest=({sites[0].pos.x:F0},{sites[0].pos.y:F0}) dist={Vector2.Distance(new Vector2(pos.x, pos.z), sites[0].pos):F0}" : ""));
+            var loops = new List<Vector3[]>();
+            var red = new Color(1f, 0.15f, 0.1f); var yellow = new Color(1f, 0.9f, 0.1f);
+            foreach (var s in sites)
+            {
+                var zc = ZoneSystem.GetZone(new Vector3(s.pos.x, 0f, s.pos.y));
+                int kx = zc.x + CalderaVizKeyOffset, kz = zc.y;
+                if (!_calderaVizZones.Contains((kx, kz))) _calderaVizZones.Add((kx, kz));
+                float cy = wg.GetHeight(s.pos.x, s.pos.y);
+                DebugViz.AddToZone(kx, kz, new[] { new Vector3(s.pos.x, cy - 6f, s.pos.y), new Vector3(s.pos.x, cy + 250f, s.pos.y) }, yellow, 1.2f);
+                loops.Clear(); src.PolylinesNear(s.pos, 1f, loops);
+                foreach (var poly in loops) if (poly.Length >= 2) DebugViz.AddToZone(kx, kz, poly, red, 1.0f);
+            }
+        }
         // Per-biome vegetation interpretation overrides (applied live at PlaceVegetation, restored after — never baked).
         internal struct VegOverride { public float density, widen, forestMax, groupRadius, tiltInherit, randTilt, maxTilt, conformMaxTilt, supportRadius; public bool inForest; public int groupSize; public bool vanillaHeight; }
         internal static volatile Dictionary<Heightmap.Biome, VegOverride> _vegByBiome = new Dictionary<Heightmap.Biome, VegOverride>();
@@ -788,6 +871,11 @@ namespace ProceduralTerrain
         internal static float _locDomeHeight       = 0f;     // metres the location protection DOME rises over the pad centre (hemisphere bubble, terrain free above). 0 = full-column protect (guaranteed open to sky — spawn/altars)
         internal static float _locBandFade         = 8f;     // metres the location protection tapers out above the dome top
         internal static bool  _applyGroundwork     = true;   // bake location terrain modifiers into the baseline
+        // Conform a location (prefab Y + groundwork pad, never XZ) to PT's composed macro surface, so heightmap
+        // features (caldera bowls, raised plains/mountains) aren't obliterated by vanilla location heights — fixes
+        // buried silver / walled-in villages, lets a ruin sit IN a caldera bowl, and the pad blends to surrounding PT
+        // with no vanilla step. On/off: off = pure vanilla placement.
+        internal static bool  _conformLocations    = true;
         // Shared global corridor graph (LocationVoronoi). When on, canal/sewer routing pulls paths from ONE global
         // annotated Voronoi graph instead of rebuilding a windowed Delaunay per seed. EXPERIMENTAL, default off —
         // when off, routing is byte-for-byte the legacy windowed CanalRouter.Route path.
@@ -802,6 +890,8 @@ namespace ProceduralTerrain
         internal static bool  _lodUnderground      = true;   // auto-hide the distant LOD terrain while the player is underground (in a cave/tunnel)
         internal static volatile bool _playerUnderground;    // updated each Update from player Y vs the carved surface
         const float LOD_UndergroundMargin = 4f;              // metres below surface before we consider the player "underground"
+        internal static bool  _canvasInjection     = false;  // CANVAS mode: compose heightmap modes (caldera) INTO WorldGenerator.GetBiomeHeight so terrain/locations/veg conform natively (Better-Continents style). off = legacy (heightmap modes applied in the carve).
+        [System.ThreadStatic] internal static bool _inCanvas;  // re-entry guard: while composing the canvas, GetBiomeHeight returns RAW vanilla (so heightmap modes see the un-canvased base, no recursion/double)
         internal static bool  _debugViz            = false;  // DEBUG: draw see-through overlay lines for brush seeds/paths (tunnels now, spines later)
         internal static bool  _vegViz              = false;  // DEBUG: per-tree conform line — green=kept, red=rejected, grey=vanilla(surfH miss)
         internal static string _vizMode            = "";     // if set (cfg [Debug] vizMode=<modename>), ONLY that mode emits carve debug-viz lines; empty = all modes
@@ -1609,6 +1699,31 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] atriums: {e}"); }
             });
+            new Terminal.ConsoleCommand("pt_gotocaldera", "pt_gotocaldera — teleport to the nearest caldera centre, using the LIVE caldera_rim mode params (same source as the debug overlay, so it lands on a real ring).", args =>
+            {
+                try
+                {
+                    var player = Player.m_localPlayer; var wg = WorldGenerator.instance;
+                    if (player == null || wg == null) { Console.instance?.Print("[PT] caldera: no player/world."); return; }
+                    if (!TryGetCalderaParams(out float spacing, out float radMax, out float radMin, out float _, out int biomeMask) || spacing <= 0f)
+                    { Console.instance?.Print("[PT] caldera: no active path-source mode (caldera_rim) in the pipeline."); return; }
+                    const float scan = 20000f;                                        // fixed wide scan (not spacing-derived)
+                    var pos = player.transform.position;
+                    var biomeNow = wg.GetBiome(pos.x, pos.z);
+                    var sites = new System.Collections.Generic.List<(Vector2 pos, float rad)>();
+                    CalderaPathSource.SitesNear(new Vector2(pos.x, pos.z), scan, spacing, radMin, radMax, wg, biomeMask, sites);
+                    if (sites.Count == 0) { Console.instance?.Print($"[PT] no caldera within {scan:F0}m. You're in {biomeNow}. Head toward ashlands and retry."); return; }
+                    var p2 = new Vector2(pos.x, pos.z); float bd = float.MaxValue; Vector2 bc = sites[0].pos; float br = sites[0].rad;
+                    foreach (var s in sites) { float d = (s.pos - p2).sqrMagnitude; if (d < bd) { bd = d; bc = s.pos; br = s.rad; } }
+                    // Land at the CENTRE on the composed (walkable) surface, not the +X rim at vanilla height — the rim
+                    // frequently lands in water. From the centre you see the whole tooth ring around you.
+                    float ch = ComposedSurfaceSample(bc.x, bc.y, wg);
+                    var target = new Vector3(bc.x, Mathf.Max(ch, wg.GetHeight(bc.x, bc.y)) + 2f, bc.y);
+                    player.TeleportTo(target, player.transform.rotation, true);
+                    Console.instance?.Print($"[PT] caldera: centre ({bc.x:F0},{bc.y:F0}) r{br:F0}, {sites.Count} total — teleported to its CENTRE (surfH {ch:F0}). The tooth ring is ~{br:F0}m out all around you.");
+                }
+                catch (Exception e) { Log.LogError($"[PT] gotocaldera: {e}"); }
+            });
             new Terminal.ConsoleCommand("pt_gotoatrium", "pt_gotoatrium [n] — teleport to the Nth-nearest atrium the carve ACTUALLY emitted (default 1). These are recorded as zones generate, so explore some plains first if none are found.", args =>
             {
                 try
@@ -1730,6 +1845,174 @@ namespace ProceduralTerrain
                     DrawLightSeeds(player.transform.position, radius);
                 }
                 catch (Exception e) { Log.LogError($"[PT] lightfield: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_caldera", "pt_caldera [spacing] [radmax] [radmin] [wiggle] — overlay the ACTUAL nearest seeded AshLands caldera (the real SitesNear site + its real PolylinesNear loop the carve stamps teeth along): red centre line, the green loop polyline, and the per-step tooth centres. Also reports the loop's height vs sea level. Defaults match the caldera_rim profile 1500/200/100/0.12. pt_viz_clear wipes.", args =>
+            {
+                try
+                {
+                    var player = Player.m_localPlayer; if (player == null) { Console.instance?.Print("[PT] caldera: no player."); return; }
+                    var wg = WorldGenerator.instance; if (wg == null) { Console.instance?.Print("[PT] caldera: no world generator."); return; }
+                    float spacing = 1500f, radMax = 200f, radMin = 100f, wiggle = 0.12f;
+                    if (args.Length >= 2 && float.TryParse(args[1], out var a1) && a1 > 0f) spacing = a1;
+                    if (args.Length >= 3 && float.TryParse(args[2], out var a2) && a2 > 0f) radMax = a2;
+                    if (args.Length >= 4 && float.TryParse(args[3], out var a3) && a3 > 0f) radMin = a3;
+                    if (args.Length >= 5 && float.TryParse(args[4], out var a4)) wiggle = a4;
+                    Vector3 c = player.transform.position;
+                    // Find the ACTUAL nearest seeded caldera site (same lattice the carve uses), not a preview at the player.
+                    var sites = new System.Collections.Generic.List<(Vector2 pos, float rad)>();
+                    CalderaPathSource.SitesNear(new Vector2(c.x, c.z), 20000f, spacing, radMin, radMax, wg, (int)Heightmap.Biome.AshLands, sites);
+                    if (sites.Count == 0) { Console.instance?.Print("[PT] caldera: no AshLands site within 20000m. Use pt_gotocaldera first."); return; }
+                    var p2 = new Vector2(c.x, c.z); Vector2 bc = sites[0].pos; float br = sites[0].rad; float bd = float.MaxValue;
+                    foreach (var s in sites) { float d = (s.pos - p2).sqrMagnitude; if (d < bd) { bd = d; bc = s.pos; br = s.rad; } }
+                    DebugViz.Enabled = true;
+                    DebugViz.Radius  = Mathf.Max(DebugViz.Radius, br * 2f + 400f);
+                    var z = ZoneSystem.GetZone(new Vector3(bc.x, 0f, bc.y));
+                    int ox = z.x, oz = z.y;
+                    // centre: a tall vertical marker at the TRUE site centre
+                    float cy = wg.GetHeight(bc.x, bc.y);
+                    DebugViz.AddToZone(ox, oz, new[] { new Vector3(bc.x, cy - 4f, bc.y), new Vector3(bc.x, cy + 400f, bc.y) }, new Color(1f, 0.2f, 0.1f), 1.0f);
+                    // the REAL loop polyline the carve consumes (PolylinesNear) — this is exactly where teeth get stamped.
+                    var caldera = new CalderaPathSource(wg, spacing, radMin, radMax, wiggle, (int)Heightmap.Biome.AshLands);
+                    var loops = new System.Collections.Generic.List<Vector3[]>();
+                    caldera.PolylinesNear(bc, 1f, loops);   // small radius → just the loop(s) containing this site
+                    float sea = ZoneSystem.instance != null ? ZoneSystem.instance.m_waterLevel : 30f;
+                    float ymin = float.MaxValue, ymax = float.MinValue; int under = 0, tot = 0;
+                    foreach (var poly in loops)
+                    {
+                        var loopPts = new System.Collections.Generic.List<Vector3>(poly.Length);
+                        foreach (var pnt in poly) { loopPts.Add(pnt + Vector3.up * 1f); ymin = Mathf.Min(ymin, pnt.y); ymax = Mathf.Max(ymax, pnt.y); tot++; if (pnt.y < sea) under++; }
+                        DebugViz.AddToZone(ox, oz, loopPts, new Color(0.2f, 1f, 0.4f), 0.6f);
+                        // tooth centres: every ~4m step (cStep2 in the carve), a short vertical stub so you see packing
+                        for (int pi = 1; pi < poly.Length; pi++)
+                        {
+                            float segLen = Vector3.Distance(poly[pi - 1], poly[pi]);
+                            int nst = Mathf.Max(1, Mathf.RoundToInt(segLen / 4f));
+                            for (int st = 1; st <= nst; st++) { var tp = Vector3.Lerp(poly[pi - 1], poly[pi], (float)st / nst); DebugViz.AddToZone(ox, oz, new[] { tp, tp + Vector3.up * 10f }, new Color(0.15f, 0.8f, 0.35f), 0.3f); }
+                        }
+                    }
+                    string wet = tot > 0 ? $"loop Y {ymin:F0}–{ymax:F0} (sea {sea:F0}); {under}/{tot} points UNDERWATER" : "no loop points";
+                    Console.instance?.Print($"[PT] caldera: centre ({bc.x:F0},{bc.y:F0}) r{br:F0}, dist {Mathf.Sqrt(bd):F0}m. {wet}. Red=centre, green=real loop, stubs=tooth steps. pt_viz_clear to wipe.");
+                }
+                catch (Exception e) { Log.LogError($"[PT] caldera: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_calderamap", "pt_calderamap [halfworld] [res] [spacing] [radmax] [radmin] — render a top-down world PNG (biomes: AshLands=red land=grey ocean=blue) with EVERY caldera SITE the lattice seeds (yellow centre + ring). Answers 'are calderas placed anywhere, and where'. Writes pt_calderamap.png. Defaults 10500/1024/1500/200/100.", args =>
+            {
+                try
+                {
+                    var wg = WorldGenerator.instance; if (wg == null) { Console.instance?.Print("[PT] calderamap: no world generator."); return; }
+                    float half = 10500f; int res = 1024;
+                    // default to the LIVE caldera_rim params (not stale hardcoded values) so the map matches the carve
+                    if (!TryGetCalderaParams(out float spacing, out float radMax, out float radMin, out float _, out int _)) { spacing = 1500f; radMax = 60f; radMin = 30f; }
+                    int graphVerts = LocationVoronoi.Get(_corridorSteiner, _corridorClearance)?.Verts.Length ?? -1;
+                    if (args.Length >= 2 && float.TryParse(args[1], out var a1) && a1 > 0f) half = a1;
+                    if (args.Length >= 3 && int.TryParse(args[2], out var a2) && a2 >= 64) res = a2;
+                    if (args.Length >= 4 && float.TryParse(args[3], out var a3) && a3 > 0f) spacing = a3;
+                    if (args.Length >= 5 && float.TryParse(args[4], out var a4) && a4 > 0f) radMax = a4;
+                    if (args.Length >= 6 && float.TryParse(args[5], out var a5) && a5 > 0f) radMin = a5;
+                    var tex = new Texture2D(res, res, TextureFormat.RGBA32, false);
+                    float sea0 = ZoneSystem.instance != null ? ZoneSystem.instance.m_waterLevel : 30f;
+                    float worldR = 10000f;   // Valheim playable edge ≈ 10000m; beyond is drawn black
+                    // background: shade by HEIGHT vs sea so coastlines/landmasses are visible. Ocean=blue (darker=deeper),
+                    // land=grey (brighter=higher), AshLands land tinted red. Outside the world radius = black.
+                    var voidC = new Color(0f, 0f, 0f);
+                    for (int iz = 0; iz < res; iz++)
+                    for (int ix = 0; ix < res; ix++)
+                    {
+                        float wx = (ix / (float)(res - 1) - 0.5f) * 2f * half;
+                        float wz = (iz / (float)(res - 1) - 0.5f) * 2f * half;
+                        if (wx * wx + wz * wz > worldR * worldR) { tex.SetPixel(ix, iz, voidC); continue; }
+                        float h = wg.GetHeight(wx, wz);
+                        bool ash = wg.GetBiome(wx, wz) == Heightmap.Biome.AshLands;
+                        Color c;
+                        if (ash) { float e = Mathf.Clamp01((h - sea0) / 120f); c = h < sea0 ? new Color(0.35f, 0.08f, 0.06f) : Color.Lerp(new Color(0.55f, 0.16f, 0.10f), new Color(0.98f, 0.50f, 0.22f), e); }   // AshLands always red (dark=underwater)
+                        else if (h < sea0) { float d = Mathf.Clamp01((sea0 - h) / 40f); c = Color.Lerp(new Color(0.18f, 0.30f, 0.48f), new Color(0.05f, 0.08f, 0.22f), d); }      // ocean depth
+                        else { float e = Mathf.Clamp01((h - sea0) / 120f); c = Color.Lerp(new Color(0.20f, 0.22f, 0.20f), new Color(0.72f, 0.74f, 0.70f), e); }                    // other land
+                        tex.SetPixel(ix, iz, c);
+                    }
+                    // locations (cyan) — plot the protected location footprints so we can judge intersection later
+                    var colLoc = new Color(0.1f, 0.9f, 0.95f);
+                    foreach (var loc in _locationPositions)
+                    {
+                        int lx = Mathf.RoundToInt((loc.pos.x / (2f * half) + 0.5f) * (res - 1)), lz = Mathf.RoundToInt((loc.pos.y / (2f * half) + 0.5f) * (res - 1));
+                        if (lx >= 0 && lx < res && lz >= 0 && lz < res) tex.SetPixel(lx, lz, colLoc);
+                    }
+                    // caldera sites across the whole world (+ per-gate rejection tally)
+                    var sites = new System.Collections.Generic.List<(Vector2 pos, float rad)>();
+                    var gate = new int[4];
+                    CalderaPathSource.SitesNear(Vector2.zero, half, spacing, radMin, radMax, wg, (int)Heightmap.Biome.AshLands, sites, gate);
+                    float sea = ZoneSystem.instance != null ? ZoneSystem.instance.m_waterLevel : 30f;
+                    int underwater = 0;
+                    var mag = new Color(1f, 0.1f, 0.9f); var wht = new Color(1f, 1f, 1f); var yel = new Color(1f, 0.95f, 0.2f);
+                    System.Func<float, int> toPx = w => Mathf.Clamp(Mathf.RoundToInt((w / (2f * half) + 0.5f) * (res - 1)), 0, res - 1);
+                    foreach (var (sp, rad) in sites)
+                    {
+                        if (sp.x * sp.x + sp.y * sp.y > worldR * worldR) continue;    // ignore sites past the world edge
+                        float sy = wg.GetHeight(sp.x, sp.y); if (sy < sea) underwater++;
+                        int cx = toPx(sp.x), cz = toPx(sp.y);
+                        var dot = sy < sea ? wht : mag;                                          // magenta = above sea, white = below (high contrast on red)
+                        for (int dz = -3; dz <= 3; dz++) for (int dx = -3; dx <= 3; dx++) { int px = cx + dx, pz = cz + dz; if (px >= 0 && px < res && pz >= 0 && pz < res) tex.SetPixel(px, pz, dot); }
+                        int rsegs = Mathf.Max(64, Mathf.RoundToInt(rad / 2f));
+                        for (int k = 0; k < rsegs; k++)
+                        {
+                            float ang = k * (Mathf.PI * 2f / rsegs);
+                            int px = toPx(sp.x + rad * Mathf.Cos(ang)), pz = toPx(sp.y + rad * Mathf.Sin(ang));
+                            if (px >= 0 && px < res && pz >= 0 && pz < res) tex.SetPixel(px, pz, yel);
+                        }
+                    }
+                    string dir = System.IO.Path.GetDirectoryName(ConfigPath)!;
+                    string path = System.IO.Path.Combine(dir, "pt_calderamap.png");
+                    System.IO.File.WriteAllBytes(path, tex.EncodeToPNG());
+                    UnityEngine.Object.Destroy(tex);
+                    var msg = $"[PT] calderamap: placed {sites.Count} (rad {radMin:F0}-{radMax:F0}, sep {spacing:F0}). locationsCached={_locationsCached} locations={_locationPositions.Count} corridorGraphVerts={graphVerts} globalSites={gate[0]}. {(graphVerts < 0 ? "GRAPH NOT BUILT (need locations generated + corridorGraph=true)" : "")} → {path}";
+                    Log.LogInfo(msg); Console.instance?.Print(msg);
+                }
+                catch (Exception e) { Log.LogError($"[PT] calderamap: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_heightmap", "pt_heightmap [radius] — render height-shaded PNGs of a patch around you to assess heightmap composition: pt_hm_base.png (vanilla), pt_hm_composed.png (after heightmap modes), pt_hm_diff.png (what the modes mixed in: blue=lowered, red=raised). Default radius 400.", args =>
+            {
+                try
+                {
+                    var player = Player.m_localPlayer; var wg = WorldGenerator.instance;
+                    if (player == null || wg == null) { Console.instance?.Print("[PT] heightmap: no player/world."); return; }
+                    float radius = 400f; if (args.Length >= 2 && float.TryParse(args[1], out float r) && r > 0f) radius = r;
+                    int res = 512; float step = radius * 2f / res;
+                    var pos = player.transform.position; float cx = pos.x, cz = pos.z;
+                    var baseH = new float[res * res]; var compH = new float[res * res];
+                    float bmin = float.MaxValue, bmax = float.MinValue, dmax = 0f;
+                    for (int iz = 0; iz < res; iz++)
+                    for (int ix = 0; ix < res; ix++)
+                    {
+                        float wx = cx + (ix - res / 2) * step, wz = cz + (iz - res / 2) * step;
+                        float b = GroundHeight(wx, wz, wg);
+                        float c = HeightmapMode.ApplyAll(b, wx, wz, wg);
+                        baseH[iz * res + ix] = b; compH[iz * res + ix] = c;
+                        if (b < bmin) bmin = b; if (b > bmax) bmax = b; if (c < bmin) bmin = c; if (c > bmax) bmax = c;
+                        float d = Mathf.Abs(c - b); if (d > dmax) dmax = d;
+                    }
+                    float span = Mathf.Max(1f, bmax - bmin);
+                    var texB = new Texture2D(res, res, TextureFormat.RGBA32, false);
+                    var texC = new Texture2D(res, res, TextureFormat.RGBA32, false);
+                    var texD = new Texture2D(res, res, TextureFormat.RGBA32, false);
+                    float sea = ZoneSystem.instance != null ? ZoneSystem.instance.m_waterLevel : 30f;
+                    Color Shade(float hh) { float t = (hh - bmin) / span; var g = new Color(t, t, t); return hh < sea ? Color.Lerp(g, new Color(0.1f, 0.2f, 0.5f), 0.5f) : g; }  // grayscale by height; blue tint below sea (shared scale)
+                    for (int iz = 0; iz < res; iz++)
+                    for (int ix = 0; ix < res; ix++)
+                    {
+                        int k = iz * res + ix;
+                        texB.SetPixel(ix, iz, Shade(baseH[k]));
+                        texC.SetPixel(ix, iz, Shade(compH[k]));
+                        float d = (compH[k] - baseH[k]) / Mathf.Max(1f, dmax);   // −1..1
+                        texD.SetPixel(ix, iz, d >= 0f ? Color.Lerp(Color.white, new Color(0.9f, 0.1f, 0.1f), d) : Color.Lerp(Color.white, new Color(0.1f, 0.3f, 0.9f), -d));
+                    }
+                    string dir = System.IO.Path.GetDirectoryName(ConfigPath)!;
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(dir, "pt_hm_base.png"),     texB.EncodeToPNG());
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(dir, "pt_hm_composed.png"), texC.EncodeToPNG());
+                    System.IO.File.WriteAllBytes(System.IO.Path.Combine(dir, "pt_hm_diff.png"),     texD.EncodeToPNG());
+                    UnityEngine.Object.Destroy(texB); UnityEngine.Object.Destroy(texC); UnityEngine.Object.Destroy(texD);
+                    var msg = $"[PT] heightmap: center ({cx:F0},{cz:F0}) ±{radius:F0}m, H {bmin:F0}–{bmax:F0} (shared scale), max |Δ|={dmax:F1}m. → pt_hm_base/composed/diff.png in {dir}";
+                    Log.LogInfo(msg); Console.instance?.Print(msg);
+                }
+                catch (Exception e) { Log.LogError($"[PT] heightmap: {e}"); }
             });
             new Terminal.ConsoleCommand("pt_spawncount", "pt_spawncount [filter] — tally all LOADED networked objects (ZNetViews in the active area) by prefab name, top 30 (or only names containing [filter]). Diagnose spawn-count/draw-call lag — run it standing still.", args =>
             {

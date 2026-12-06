@@ -100,6 +100,8 @@ namespace ProceduralTerrain
                             LocFadeR = Mathf.Max(0.001f, lfd);
                         else if (k == "locminradius" && float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float lmr))
                             LocProtectR = Mathf.Max(0f, lmr);
+                        else if (k == "conformlocations")
+                            _conformLocations = !(v == "0" || v == "off" || v == "false");
                     }
                 }
             }

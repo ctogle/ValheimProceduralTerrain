@@ -111,6 +111,8 @@ namespace ProceduralTerrain
                 { "isotropic_tunnel",    () => new IsotropicTunnel()    },
                 { "isotropic_strata",    () => new IsotropicStrata()    },
                 { "surface_blobs",       () => new SurfaceBlobs()       },
+                { "caldera",             () => new CalderaHeightmap()   },   // HeightmapMode parameterization
+                { "dunes",               () => new DunesHeightmap()     },   // HeightmapMode parameterization
             };
 
         // Parse a [Profile:name] section into a TerrainProfile.
@@ -473,6 +475,8 @@ namespace ProceduralTerrain
                             _hideMist = (v == "1" || v == "true");
                         if (k == "lodunderground")
                             _lodUnderground = !(v == "0" || v == "false");
+                        if (k == "canvasinjection")
+                            _canvasInjection = (v == "1" || v == "true");
                         if (k == "debugviz")
                             DebugViz.Enabled = _debugViz = (v == "1" || v == "true");
                         if (k == "vizmode")
@@ -592,6 +596,7 @@ namespace ProceduralTerrain
             Plugin.ZoneGradCache.Clear();
             Plugin.VanillaHeight.Clear();
             Plugin.ClearComposedSurfCache();   // formation params may have changed → cached surface nodes are stale
+            CalderaHeightmap.ClearCache();     // caldera erosion patches are keyed to the old params → rebuild on reload
 
             // Build _biomeParams [biome][pipelineIdx][paramIdx]
             var newBiomeParams = new Dictionary<Heightmap.Biome, float[][]>();

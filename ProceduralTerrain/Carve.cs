@@ -186,10 +186,17 @@ namespace ProceduralTerrain
 
             anyPipelineActive = !knownVanilla && _pipeline.Length > 0 && _cb.bkModeParams != null &&
                 _pipeline.Any(m => _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
-            if (anyPipelineActive)
+            // A zone whose only active modes are HEIGHTMAP modes (caldera/dunes — no 3D SDF to carve) needs no coarse
+            // SDF field: with the canvas on, GroundHeight already carries the composed surface, so VanillaFill emits it
+            // per-column at FULL RES (same cost as vanilla terrain) — no coarse-XZ terracing/faceting. The coarse
+            // FillPhase1 path is only needed when a real 3D SDF mode is active (or canvas off, where the heightmap isn't
+            // folded into GroundHeight and must be composed inside the coarse path).
+            bool any3dActive = anyPipelineActive &&
+                _pipeline.Any(m => !(m is HeightmapMode) && _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
+            if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
                 FillPhase1(buf, bw, bh, extLo, s, ox, oz, overlap, wg, cw4, nearbyLocs, heightGrid);
             else
-                VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // no active modes → emit the base surface directly (skip compose/upsample)
+                VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
             _phFill = System.Diagnostics.Stopwatch.GetTimestamp();
 
             CaveProfile blurProf = centerProf;
@@ -532,6 +539,9 @@ namespace ProceduralTerrain
                 }
                 if (!_parallelBakeActive)
                     PutSurfH((ox, oz), (bw, extLo, s, surfH));
+                { float mx = float.MinValue; for (int i = 0; i < surfH.Length; i++) if (!float.IsNaN(surfH[i]) && surfH[i] > mx) mx = surfH[i];
+                  float topY = (extLo + bh - 1) * s;
+                  if (mx > topY - 3f * s) Log.LogWarning($"[PT-clip] zone({ox},{oz}) maxSurfH={mx:F1} HIT bufferTop={topY:F1} (extLo={extLo} bh={bh} s={s}) — surface clipped"); }
             }
             _phSurf = System.Diagnostics.Stopwatch.GetTimestamp();
 
@@ -699,7 +709,9 @@ namespace ProceduralTerrain
             for (int gx = -overlap; gx <= w + overlap; gx++)
             for (int gz = -overlap; gz <= w + overlap; gz++)
             {
-                float h = GroundHeight((ox + gx) * s, (oz + gz) * s, wg) / s;
+                float wx = (ox + gx) * s, wz = (oz + gz) * s;
+                // Bound by the COMPOSED surface (vanilla + heightmap modes) so the extent covers caldera massif/rim/bowl.
+                float h = HeightmapMode.ApplyAll(GroundHeight(wx, wz, wg), wx, wz, wg) / s;
                 if (h < minH) minH = h;
                 if (h > maxH) maxH = h;
             }
@@ -1424,6 +1436,11 @@ namespace ProceduralTerrain
                         float chainLaunchUp = _cb.bkModeParams![mi][76][cc];                 // initial upward velocity → lob + steep descent
                         float chainTaper = Mathf.Clamp(_cb.bkModeParams![mi][77][cc], 0.05f, 1f);  // radius mult at chain end (progress-from-root → branches inherit)
                         float canalMeander = _cb.bkModeParams![mi][78][cc];                        // routed-canal lateral snake amplitude (0 = straight)
+                        float pathSource     = _cb.bkModeParams![mi][79][cc];                       // 0 = legacy/corridor, 1 = caldera loop source
+                        float calderaSpacing = _cb.bkModeParams![mi][80][cc];                       // caldera site lattice spacing
+                        float calderaRad     = _cb.bkModeParams![mi][81][cc];                       // caldera ring radius (max of roll)
+                        float calderaRadMin  = _cb.bkModeParams![mi][82][cc];                       // caldera ring radius (min of roll; 0 = fixed)
+                        float calderaWiggle  = _cb.bkModeParams![mi][83][cc];                       // caldera ring organic wobble fraction
                         float ridgeRatio  = _cb.bkModeParams![mi][30][cc];
                         float branchProb  = _cb.bkModeParams![mi][31][cc];
                         float branchAngle = _cb.bkModeParams![mi][32][cc];
@@ -1476,6 +1493,25 @@ namespace ProceduralTerrain
                             var bp = kv.Value;
                             if (bp != null && mi < bp.Length && bp[mi] != null && bp[mi].Length > 2)
                             { if (bp[mi][0] > peakMaxR) peakMaxR = bp[mi][0]; if (bp[mi][2] > peakMinR) peakMinR = bp[mi][2]; }
+                        }
+                        // PATH-SOURCE modes (caldera): the SHAPE params (stretchN=height, taper, pnorm, stretchT/G,
+                        // taperPow) are read ONCE at the zone-centre cell and are biome-BLENDED. The ring crosses many
+                        // zones, each sampling a different blended value → teeth size VARIES PER ZONE and none reach
+                        // full height (coastFade/edge zones dilute toward the stretchN=1 default). Take the unblended
+                        // PEAK across biomes that run the mode so every zone stamps identical full-size teeth.
+                        if (pathSource >= 0.5f)
+                        {
+                            foreach (var kv in _biomeParams)
+                            {
+                                var P = kv.Value; if (P == null || mi >= P.Length || P[mi] == null) continue; var q = P[mi];
+                                if (q.Length < 14 || q[0] <= 0f) continue;                     // biome doesn't run this mode
+                                if (q[3]  > stretchN) stretchN = q[3];
+                                if (q[4]  > taper)    taper    = q[4];
+                                if (q[5]  > pnorm)    pnorm    = q[5];
+                                if (q[11] > stretchG) stretchG = q[11];
+                                if (q[12] > stretchT) stretchT = q[12];
+                                if (q[13] > taperPow) taperPow = q[13];
+                            }
                         }
                         float freq = _cb.bkModeParams![mi][1][cc];
                         float L = freq > 1e-4f ? 1f / freq : 20f;              // lattice spacing (world units)
@@ -1569,7 +1605,10 @@ namespace ProceduralTerrain
                         var colSeed = new Color(0.7f, 0.2f, 1f);   // purple = accepted seed (drawn along the surface normal)
                         var colPath = new Color(1f, 0.15f, 0.1f);  // red = tunnel chain
                         var colCand = new Color(0.45f, 0.45f, 0.45f); // grey = near-surface lattice candidate (rejected by a gate if no purple on it)
-                        for (int li = li0; li <= li1; li++)
+                        // PATH-SOURCE modes (pathsource≥0.5, e.g. caldera_rim) stamp ONLY along their path — skip the
+                        // default lattice SCATTER entirely, else coverage=1 carves blobs across the whole biome (the
+                        // "purple ticks everywhere, no ring" bug). The guard on the outer loop makes it run zero iterations.
+                        for (int li = li0; li <= li1 && pathSource < 0.5f; li++)
                         for (int lj = lj0; lj <= lj1; lj++)
                         for (int lk = lk0; lk <= lk1; lk++)
                         {
@@ -2010,6 +2049,49 @@ namespace ProceduralTerrain
                             }
                         }
 
+                        // CALDERA (graph-free macro path): consume the caldera IPathSource and stamp along its loops —
+                        // the same follower as the canal block below, but with no corridor-graph precondition. Gated
+                        // by pathsource (default 0 → skipped). Tooth shape comes from the mode's brush params downstream.
+                        if (pathSource >= 0.5f && wg != null)
+                        {
+                            float zcx2 = 0.5f * (wxLo + wxHi), zcz2 = 0.5f * (wzLo + wzHi);
+                            float zhalf2 = 0.5f * Mathf.Sqrt((wxHi - wxLo) * (wxHi - wxLo) + (wzHi - wzLo) * (wzHi - wzLo));
+                            int biomeMask2 = 0;
+                            if (biomeMajority > 0f)
+                                foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) biomeMask2 |= (int)kv.Key; }
+                            var caldera = new CalderaPathSource(wg, calderaSpacing, calderaRadMin, calderaRad, calderaWiggle, biomeMask2);
+                            var loopScratch = new List<Vector3[]>();
+                            caldera.PolylinesNear(new Vector2(zcx2, zcz2), zhalf2 + reach + Mathf.Max(calderaRad, 128f), loopScratch);
+                            // DISTINCT PILLARS: space stamps ~3× the pillar radius apart so they read as separate
+                            // columns around the ring, not a continuous smear. (Legibility pass — tune later.)
+                            float cStep2 = Mathf.Max(8f, peakMaxR * 3f);
+                            // NOTE: caldera center+ring VIZ is drawn by Plugin.DrawCalderaOverlay() (a main-thread overlay
+                            // off the path source), NOT here — carve-time viz can't show for bake-SERVED zones (they never
+                            // carve). This branch only stamps the pillar geometry.
+                            foreach (var poly in loopScratch)
+                            {
+                                for (int pi = 1; pi < poly.Length; pi++)
+                                {
+                                    Vector3 a = poly[pi - 1], b = poly[pi];
+                                    float segLen = Vector3.Distance(a, b);
+                                    int nst = Mathf.Max(1, Mathf.RoundToInt(segLen / cStep2));
+                                    Vector3 dir = b - a; dir.y = 0f; if (dir.sqrMagnitude < 1e-6f) dir = new Vector3(1f, 0f, 0f); dir = dir.normalized;
+                                    var pG = dir;
+                                    var pN = Vector3.up - Vector3.Dot(Vector3.up, pG) * pG; if (pN.sqrMagnitude < 1e-5f) pN = Vector3.Cross(pG, Vector3.right); pN = pN.normalized;
+                                    var pT = Vector3.Cross(pN, pG).normalized;
+                                    for (int st = 1; st <= nst; st++)
+                                    {
+                                        var pos = Vector3.Lerp(a, b, (float)st / nst);
+                                        if (biomeMask2 != 0 && (biomeMask2 & (int)wg.GetBiome(pos.x, pos.z)) == 0) continue;
+                                        float cr = peakMaxR;                                   // constant radius — no swell wobble (legibility pass)
+                                        var cpos = pos + pN * (liftFrac * cr);
+                                        centers.Add(cpos); normals.Add(pN); tangG.Add(pG); tangT.Add(pT); radii.Add(cr);
+                                        if (cr > maxChainReach) maxChainReach = cr;
+                                    }
+                                }
+                            }
+                        }
+
                         // NETWORK-DRIVEN CANALS + ATRIUMS: the shared CorridorNetwork (coast mouths routed inland and
                         // unioned) is the single source. We stamp its canal polylines near this zone, and atriums are
                         // the network's junctions → ON the carved tunnels by construction (no connector hack).
@@ -2041,7 +2123,10 @@ namespace ProceduralTerrain
                                 float cStep = Mathf.Max(1f, Mathf.Abs(chainStep));
                                 // CANAL TUBES: stamp along each network canal polyline near the zone (swell-noised radius).
                                 var canalScratch = new List<Vector3[]>();
-                                net.CanalsNear(new Vector2(zcx, zcz), zhalf + reach + 128f, canalScratch);
+                                // path-source abstraction: canals consume the corridor network THROUGH IPathSource
+                                // (pure pass-through here; lets the blob mode select other registered sources later).
+                                IPathSource pathSrc = new CorridorPathSource(net);
+                                pathSrc.PolylinesNear(new Vector2(zcx, zcz), zhalf + reach + 128f, canalScratch);
                                 foreach (var poly in canalScratch)
                                 {
                                     var runPts = viz ? new List<Vector3> { poly[0] } : null;
@@ -2991,7 +3076,9 @@ namespace ProceduralTerrain
                 }
                 h = addh + (found ? droot : 0f);
             }
-            return h;
+            // canvas on → heightmap modes are already in GroundHeight (m_baseHeights = patched GetBiomeHeight); canvas
+            // off → compose them here. Either way ComposedSurfaceHeight = vanilla + caldera + isoform, no double.
+            return Plugin._canvasInjection ? h : HeightmapMode.ApplyAll(h, wx, wz, wg);
         }
 
         // Fast path for zones with NO active modes (vanilla / Ocean / any unmodified biome): fill buf with the
@@ -3200,11 +3287,15 @@ namespace ProceduralTerrain
                         if (!_parallelBakeActive) _heightCache[hKey] = h;
                     }
                 }
+                if (!Plugin._canvasInjection) h = HeightmapMode.ApplyAll(h, worldX, worldZ, wg);   // canvas off → compose heightmap modes here; canvas on → already in context.Heights (GetBiomeHeight)
                 float locFac     = 1f;
                 float locSuppress = 0f, locDomeTop = 1e9f;   // dome over the location (1e9 = full column / off)
                 RiverColumn(worldX, worldZ, wg, out float riverSuppress, out float riverDomeTop);   // per-column strength + dome top; band applied per-voxel below
                 float effectiveH = h;
-                if ((_protectLocations || _flatPlaneLocations) && nearbyLocs.Count > 0)
+                // STATUS QUO protection = fade PT terrain back toward the vanilla location pad (the bubble). RIDE-COMPOSED
+                // (conformLocations) deliberately SKIPS this fade so the composed PT surface stays at the location and the
+                // groundwork pad (re-based to composed) rides on top. Gated → conform OFF is byte-for-byte the old path.
+                if (!Plugin._conformLocations && (_protectLocations || _flatPlaneLocations) && nearbyLocs.Count > 0)
                 {
                     float minFac = 1f, flatH = h;
                     for (int li = 0; li < nearbyLocs.Count; li++)
@@ -3213,7 +3304,7 @@ namespace ProceduralTerrain
                         if (lf < minFac)
                         {
                             minFac = lf;
-                            flatH  = wg != null ? wg.GetHeight(nearbyLocs[li].pos.x, nearbyLocs[li].pos.y) : h;
+                            flatH  = wg == null ? h : wg.GetHeight(nearbyLocs[li].pos.x, nearbyLocs[li].pos.y);   // vanilla pad height
                         }
                     }
                     if (_protectLocations)
@@ -3587,10 +3678,13 @@ namespace ProceduralTerrain
 
         static void Prefix(ref Vector3 pos)
         {
+            if (!Plugin._conformLocations) return;                   // off → pure vanilla Y (XZ never changes either way)
             var wg = WorldGenerator.instance;
             if (wg == null) return;
-            float vanillaY = wg.GetHeight(pos.x, pos.z);
-            pos.y = Plugin.FindCarvedSurfaceY(pos.x, vanillaY, pos.z);
+            // Conform the prefab onto the composed macro surface (UP and DOWN — so a ruin drops INTO a caldera bowl).
+            // Use ComposedSurfaceHeight (exact, per-point, seam-accurate) — NOT ComposedSurfaceSample, which steps up
+            // toward the dominant biome at seams and floated pads high ("looked terrible"). Matches the groundwork re-base.
+            pos.y = Plugin.ComposedSurfaceHeight(pos.x, pos.z, wg);
         }
     }
 

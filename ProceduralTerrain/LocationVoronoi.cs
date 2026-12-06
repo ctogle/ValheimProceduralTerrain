@@ -354,6 +354,7 @@ namespace ProceduralTerrain
         }
 
         static int _graphId;   // bumped each Build so the network cache invalidates with the graph
+        internal static int GraphId { get { lock (_lock) return _graphId; } }   // for downstream caches (caldera sites)
 
         // ---------------------------------------------------------------------------------------------------------
         // CORRIDOR NETWORK — the single source of truth for canals AND atriums. Coast-mouth graph vertices are routed

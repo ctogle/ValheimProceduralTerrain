@@ -47,7 +47,7 @@ namespace ProceduralTerrain
         // (generated first) looked fine. LocationsGenerated flips true only when that coroutine finishes,
         // which is exactly what the game itself gates on, so it's the authoritative "all locations in"
         // signal — no fixed delay, no count-stability guessing.
-        static void BuildLocationCache()
+        internal static void BuildLocationCache()
         {
             if (_locationsCached) return;
             var zs = ZoneSystem.instance;

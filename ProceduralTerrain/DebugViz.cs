@@ -131,6 +131,7 @@ namespace ProceduralTerrain
 
         void Update()
         {
+            Plugin.DrawCalderaOverlay();   // main-thread caldera centre+ring overlay (decoupled from carve/bake)
             if (!DebugViz.Enabled) return;
             // Terrain occlusion toggle: LessEqual = hidden behind terrain (filters the clutter), Always = see-through.
             Mat().SetInt("_ZTest", (int)(DebugViz.Occlude ? CompareFunction.LessEqual : CompareFunction.Always));

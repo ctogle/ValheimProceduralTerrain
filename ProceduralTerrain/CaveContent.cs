@@ -136,12 +136,16 @@ namespace ProceduralTerrain
             var biome = wg.GetBiome(zoneCenterPos.x, zoneCenterPos.z);
             if (_ccLogged < 25) { _ccLogged++; Log.LogDebug($"[PT-cave] zone center ({zoneCenterPos.x:F0},{zoneCenterPos.z:F0}) biome={biome}"); }
 
+            // Rim crags are a surface polyline pass (no SDF needed) → run before the SDF-cache gate below.
+            if (biome == Heightmap.Biome.AshLands) PlaceCalderaRimCrags(zoneCenterPos, spawnedObjects, mode.ToString() == "Ghost");
+
             // Rules active in this biome, split by how they compete: shared object pool, shared spawner pool,
             // and independent channels (Prob>=0). Channels with ZoneChance<1 roll per-zone eligibility once.
             var objPool = new List<Placement>(); var spwPool = new List<Placement>(); var channels = new List<Placement>();
             foreach (var p in _placements)
             {
                 if (p.Resolved.Length == 0 || !p.Biomes.Contains(biome)) continue;
+                if (p.Name == "caldera_rim_crags") continue;   // placed by the dedicated rim-ring pass, not the column pools
                 if (p.Prob >= 0f) channels.Add(p);
                 else if (p.Kind == PlacementKind.Spawner) spwPool.Add(p);
                 else objPool.Add(p);
@@ -544,6 +548,54 @@ namespace ProceduralTerrain
                 return true;
             }
             catch (Exception ex) { Log.LogWarning($"[PT-cave] spawn {prefab.name} failed: {ex.Message}"); if (ghost) ZNetView.FinishGhostInit(); return false; }
+        }
+
+        // Caldera RIM CRAGS: scatter rock prefabs along each caldera's crest ring to make the rim read craggy. A
+        // dedicated polyline pass — the column-crossing scanner can't target an arbitrary ring. Seam-free: crest
+        // points are a pure function of the site, and each is placed by the ONE zone whose 64 m bounds contain it;
+        // every roll (keep/jitter/pick/rot/scale) is hashed by world position, so it's deterministic and zone-independent.
+        const float RimCrestFrac = 0.6f;   // tracks [Mode:caldera] rimfrac (crest radius / caldera radius)
+        static int _rimWarn;
+        static void PlaceCalderaRimCrags(Vector3 zc, List<GameObject> spawnedObjects, bool ghost)
+        {
+            Placement? rule = null;
+            foreach (var p in _placements) if (p.Name == "caldera_rim_crags") { rule = p; break; }
+            if (rule == null) { if (_rimWarn++ == 0) Log.LogWarning("[PT-cave] caldera_rim_crags: no such [Placement] rule found."); return; }
+            if (rule.Resolved.Length == 0) { if (_rimWarn++ == 0) Log.LogWarning($"[PT-cave] caldera_rim_crags: 0 prefabs resolved from [{string.Join(",", rule.PrefabCands)}] — none exist in ZNetScene. Need real AshLands rock prefab names."); return; }
+            var wg = WorldGenerator.instance; if (wg == null) return;
+            if (!TryGetCalderaParams(out float spacing, out float radMax, out float radMin, out float _, out int mask)) return;
+
+            var sites = new List<(Vector2 pos, float rad)>();
+            CalderaPathSource.SitesNear(new Vector2(zc.x, zc.z), 48f, spacing, radMin, radMax, wg, mask, sites);
+            if (sites.Count == 0) return;
+
+            const float half = 32f;                                 // Valheim zone half-extent
+            float step = Mathf.Max(3f, rule.Spacing), embed = rule.Embed, tilt = rule.RandTilt, jp = rule.JitterPos, js = rule.JitterScale;
+            foreach (var (c, rad) in sites)
+            {
+                float crestR = RimCrestFrac * rad;
+                float dcx = c.x - zc.x, dcz = c.y - zc.z, dC = Mathf.Sqrt(dcx * dcx + dcz * dcz);
+                if (dC - crestR > half * 2f) continue;              // this zone can't touch the ring — skip the site
+                int nseg = Mathf.Max(16, Mathf.RoundToInt(2f * Mathf.PI * crestR / step));
+                for (int k = 0; k < nseg; k++)
+                {
+                    float ang = k * (Mathf.PI * 2f / nseg);
+                    float px = c.x + crestR * Mathf.Cos(ang), pz = c.y + crestR * Mathf.Sin(ang);
+                    if (px < zc.x - half || px >= zc.x + half || pz < zc.z - half || pz >= zc.z + half) continue;   // one zone owns each point
+                    int hx = Mathf.RoundToInt(px), hz = Mathf.RoundToInt(pz);
+                    if (rule.ClusterFreq > 0f && Plugin._noisePool != null &&
+                        Plugin._noisePool[1].GetNoise(px * rule.ClusterFreq, 0f, pz * rule.ClusterFreq) < rule.ClusterThresh) continue;
+                    float wx = px + (CCRand(hx, hz, 0, 40) - 0.5f) * 2f * jp;
+                    float wz = pz + (CCRand(hx, hz, 0, 41) - 0.5f) * 2f * jp;
+                    float wy = wg.GetHeight(wx, wz) - embed;
+                    var prefab = rule.Resolved[Mathf.Min(rule.Resolved.Length - 1, (int)(CCRand(hx, hz, 0, 42) * rule.Resolved.Length))];
+                    float yaw = CCRand(hx, hz, 0, 43) * 360f;
+                    Quaternion rot = Quaternion.Euler(0f, yaw, 0f);
+                    if (tilt > 0f) rot = Quaternion.AngleAxis((CCRand(hx, hz, 0, 44) - 0.5f) * 2f * tilt, new Vector3(Mathf.Cos(yaw), 0f, Mathf.Sin(yaw))) * rot;
+                    float sc = js > 0f ? 1f + (CCRand(hx, hz, 0, 45) - 0.5f) * 2f * js : 1f;
+                    SpawnCave(prefab, new Vector3(wx, wy, wz), rot, ghost, spawnedObjects, scaleMul: sc, cfg: rule);
+                }
+            }
         }
 
         // Tune a RandomFlyingBird after spawn (nesting vibe: more/longer perching, tamer noise, tighter roam) and

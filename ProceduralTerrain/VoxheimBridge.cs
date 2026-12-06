@@ -127,16 +127,54 @@ namespace ProceduralTerrain
         }
 
         internal static GroundworkOverlay BuildGroundworkOverlay(
-            Voxheim.Core.HeightGrid gw, Voxheim.Core.HeightGrid van, int width, float scale, int extLo, int bh)
+            Voxheim.Core.HeightGrid gw, Voxheim.Core.HeightGrid van, int width, float scale, int extLo, int bh,
+            int ox, int oz, WorldGenerator wg)
         {
             var ovr = new bool[width * width];
             var h   = new float[width * width];
+            bool conform = Plugin._conformLocations && wg != null;
+
+            // context.Heights (gw) is PT-polluted & INCONSISTENT between zones: it's vanilla+modifier in some, composed+
+            // modifier in others (PT writes its surface into m_heights). Detect the base ONCE PER ZONE (the pollution is
+            // per-zone) by majority vote over columns — per-column detection flips at the vanilla↔composed midpoint and
+            // makes a discontinuity RING at the location edge. One base per zone → no intra-zone flip.
+            bool composedBased = false;
+            if (conform)
+            {
+                int vanVotes = 0, compVotes = 0;
+                for (int ci = 0; ci < width; ci++)
+                for (int ri = 0; ri < width; ri++)
+                {
+                    float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
+                    float composed = Plugin.ComposedSurfaceHeight(wx, wz, wg), gwv = gw[ci, ri];
+                    if (Math.Abs(gwv - van[ci, ri]) <= Math.Abs(gwv - composed)) vanVotes++; else compVotes++;
+                }
+                composedBased = compVotes > vanVotes;
+            }
+
             for (int ci = 0; ci < width; ci++)
             for (int ri = 0; ri < width; ri++)
             {
                 int idx = ci * width + ri;
-                h[idx] = gw[ci, ri];
-                ovr[idx] = Math.Abs(gw[ci, ri] - van[ci, ri]) > 0.05f;
+                float gwv = gw[ci, ri], vanilla = van[ci, ri];
+                if (conform)
+                {
+                    // pure location modifier against the zone's base, applied to composed: composed-based → pad=gw (no
+                    // double); vanilla-based → pad=composed+modifier (lifted onto the macro surface).
+                    float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
+                    float composed = Plugin.ComposedSurfaceHeight(wx, wz, wg);
+                    float modifier = gwv - (composedBased ? composed : vanilla);
+                    bool isPad = Math.Abs(modifier) > 0.05f;
+                    ovr[idx] = isPad;
+                    h[idx]   = isPad ? composed + modifier : gwv;
+                }
+                else
+                {
+                    // STATUS QUO (unchanged): pad = the groundworked surface where it differs from the vanilla base.
+                    bool isPad = Math.Abs(gwv - vanilla) > 0.05f;
+                    ovr[idx] = isPad;
+                    h[idx]   = gwv;
+                }
             }
             return new GroundworkOverlay(width, scale, ovr, h);
         }
@@ -223,7 +261,22 @@ namespace ProceduralTerrain
             if (!haveCache)
             {
                 long _tc0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                try { Plugin.Carve(context.Heights, ox, oz, width, context.InitialScanLo, context.InitialScanHi, context.Heights.Scale, context.Heights, context.Floor.Y); }
+                // Assert PT's OWN vertical bounds (ComputeYBounds tracks the COMPOSED surface incl. heightmap modes),
+                // unioned with Voxheim's vanilla-based InitialScan so we only ever widen. builder.IncludeY below then
+                // meshes the full range PT emits → no caldera rim clipping / per-zone seam steps.
+                int scanLo = context.InitialScanLo, scanHi = context.InitialScanHi;
+                var wgb = WorldGenerator.instance;
+                if (wgb != null)
+                {
+                    // Build the location cache / corridor graph BEFORE computing bounds — the caldera's site seeding
+                    // needs it, and Carve only builds it later (inside Carve), so the FIRST zones would otherwise see
+                    // no caldera here, under-size the extent, then clip once the column loop carves the caldera.
+                    Plugin.BuildLocationCache();
+                    var (ptLo, ptHi) = Plugin.ComputeYBoundsPublic(ox, oz, width, context.Heights.Scale, wgb);
+                    scanLo = System.Math.Min(scanLo, ptLo);
+                    scanHi = System.Math.Max(scanHi, ptHi);
+                }
+                try { Plugin.Carve(context.Heights, ox, oz, width, scanLo, scanHi, context.Heights.Scale, context.Heights, context.Floor.Y); }
                 catch (Exception e) { Plugin.Log.LogError($"[PT] Carve ({ox},{oz}): {e.Message}"); return; }
                 carveMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tc0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 if (carveMs > 3.0) Plugin.Log.LogDebug($"[PT-load] Carve ({ox},{oz}) = {carveMs:F2}ms (live/unbaked)");
@@ -244,6 +297,8 @@ namespace ProceduralTerrain
 
             builder.SetFloor(context.Floor);
             builder.IncludeY(c.extLo, c.extLo + c.bh - 1);
+            if (c.extLo + c.bh - 1 > context.InitialScanHi + 5)
+                Plugin.Log.LogWarning($"[PT-bounds] zone({ox},{oz}) voxScan=[{context.InitialScanLo},{context.InitialScanHi}] carveExt=[{c.extLo},{c.extLo + c.bh - 1}] bh={c.bh} — widened above voxScan");
 
             // Sparse consume: Carve stored only the deviating band per column (the rest is served by the
             // SolidFloorRule default). Replay the runs — EXCEPT columns under location groundwork, which are
@@ -251,7 +306,7 @@ namespace ProceduralTerrain
             int floorY = context.Floor.Y;
             float scale = context.Heights.Scale;
             Plugin.GroundworkOverlay gw = gwGrid != null
-                ? Plugin.BuildGroundworkOverlay(gwGrid, vanGrid, width, scale, c.extLo, c.bh)
+                ? Plugin.BuildGroundworkOverlay(gwGrid, vanGrid, width, scale, c.extLo, c.bh, ox, oz, WorldGenerator.instance)
                 : null;
             int ovCols = 0;
             long _tSet0 = System.Diagnostics.Stopwatch.GetTimestamp();
