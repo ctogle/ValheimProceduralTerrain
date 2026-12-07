@@ -339,7 +339,13 @@ namespace ProceduralTerrain
                 for (int k = 0; k < len; k++)
                 {
                     int wy = c.extLo + start + k;
-                    bw.Set(wx, wy, wz, c.band[off + k]);
+                    sbyte d = c.band[off + k];
+                    // Skip voxels that already match Voxheim's SolidFloorRule default (solid below floorY, air above) —
+                    // the prefetch carve stores them (it ran with no voxelFloorY, so the band keeps solid-below-surface),
+                    // and Setting them is redundant. (bogey: "visits all of em.. skip the solid ones there".)
+                    if (d == 127 && wy >= floorY) continue;
+                    if (d == -127 && wy < floorY) continue;
+                    bw.Set(wx, wy, wz, d);
                     setCount++;
                 }
             }

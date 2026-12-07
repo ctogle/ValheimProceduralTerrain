@@ -54,6 +54,11 @@ namespace ProceduralTerrain
         internal static void BuildLocationCache()
         {
             if (_locationsCached) return;
+            // MAIN-THREAD ONLY: reads TerrainModifier.GetAllInstances() + tm.transform (Unity, main-thread-only). The
+            // rolling-bake worker reaches here via Carve; let it skip (the bake is PURELY PROCEDURAL — location
+            // protection is a live overlay applied in Generate, so the worker never needs the cache). The main thread
+            // (Generate / Tick) builds it. Fixes "get_transform can only be called from the main thread".
+            if (System.Threading.Thread.CurrentThread.ManagedThreadId != _mainThreadId) return;
             var zs = ZoneSystem.instance;
             if (zs == null || !zs.LocationsGenerated) return;
 
