@@ -445,7 +445,12 @@ namespace ProceduralTerrain
             }
             _phIsland = System.Diagnostics.Stopwatch.GetTimestamp();
 
-            if (_pocketRemoval && anyPipelineActive) {   // vanilla heightfield has no sealed air pockets → skip the flood
+            // Pocket removal only where a real 3D SDF mode carved volume. A HEIGHTMAP-only zone (caldera/dune/ocean
+            // island) is a single surface — topologically it CANNOT have a sealed air pocket (no overhangs), same as
+            // vanilla heightfield → skip the flood. Running it there only produces false positives: with cross-zone
+            // percolation capped (fixpointmaxzones), a multi-zone open bowl gets misclassified as a pocket and filled
+            // → the transient "cork" that a regen clears. (Gate on any3dActive, not anyPipelineActive.)
+            if (_pocketRemoval && any3dActive) {
                 System.Threading.Interlocked.Increment(ref _pocketZonesTotal);
                 Array.Clear(_cb.visitedBuf!, 0, bw * bh * bw);
                 int stride_x = bh * bw;
@@ -489,10 +494,20 @@ namespace ProceduralTerrain
                     if (cz < bw-1) { ni = idx + 1;         if (!_cb.visitedBuf![ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
                 }
 
-                int filled = 0;
-                int total  = bw * bh * bw;
+                int total  = bw * bh * bw, pocketCount = 0;
                 for (int i = 0; i < total; i++)
-                    if (!_cb.visitedBuf![i] && buf[i] >= 0f) { buf[i] = -s; filled++; }
+                    if (!_cb.visitedBuf![i] && buf[i] >= 0f) pocketCount++;
+
+                // A genuine sealed bubble is small. A "pocket" of thousands of voxels is almost always an OPEN volume
+                // misclassified because cross-zone percolation couldn't reach it (fixpoint cap) → do NOT fill it (that's
+                // the cork). Only fill small bubbles; a regen with neighbours loaded resolves the big ones correctly.
+                const int MaxPocketVox = 1200;
+                int filled = 0;
+                if (pocketCount > 0 && pocketCount <= MaxPocketVox)
+                    for (int i = 0; i < total; i++)
+                        if (!_cb.visitedBuf![i] && buf[i] >= 0f) { buf[i] = -s; filled++; }
+                else if (pocketCount > MaxPocketVox)
+                    Log.LogWarning($"[PT-pocket] zone ({ox},{oz}) SKIPPED {pocketCount} vox (> {MaxPocketVox} → misclassified open volume, not a bubble; left as-is to avoid a cork)");
 
                 if (filled > 0)
                 {
@@ -706,14 +721,25 @@ namespace ProceduralTerrain
         {
             int overlap = _overlap;
             float minH = float.MaxValue, maxH = float.MinValue;
-            for (int gx = -overlap; gx <= w + overlap; gx++)
-            for (int gz = -overlap; gz <= w + overlap; gz++)
+            float minWX = 0, minWZ = 0, maxWX = 0, maxWZ = 0;   // track the extreme columns for the anomaly report
+            // COARSE sample: bounds only need the surface min/max, not every column. Step 4 cuts the per-column ApplyAll
+            // (the invade hot-path) ~16× here; the caller's hi/lo margins (24+ vox) absorb any peak missed between samples.
+            const int yStep = 4;
+            for (int gx = -overlap; gx <= w + overlap; gx += yStep)
+            for (int gz = -overlap; gz <= w + overlap; gz += yStep)
             {
                 float wx = (ox + gx) * s, wz = (oz + gz) * s;
                 // Bound by the COMPOSED surface (vanilla + heightmap modes) so the extent covers caldera massif/rim/bowl.
                 float h = HeightmapMode.ApplyAll(GroundHeight(wx, wz, wg), wx, wz, wg) / s;
-                if (h < minH) minH = h;
-                if (h > maxH) maxH = h;
+                if (h < minH) { minH = h; minWX = wx; minWZ = wz; }
+                if (h > maxH) { maxH = h; maxWX = wx; maxWZ = wz; }
+            }
+            // MEASURE the over/underflow: an extreme composed height here is what explodes the buffer (saturated zone).
+            // A sane zone spans well under ~400 voxels; log the culprit column + value when it doesn't.
+            if (HeightmapMode._anomalyN < 40 && (maxH - minH) > 400f)
+            {
+                HeightmapMode._anomalyN++;
+                Log.LogWarning($"[PT-ybounds-anom] zone({ox},{oz}) span={(maxH - minH):F0}vox  minH={minH * s:F0}m @({minWX:F0},{minWZ:F0})  maxH={maxH * s:F0}m @({maxWX:F0},{maxWZ:F0})");
             }
             return ((int)Math.Floor(minH) - 2, (int)Math.Ceiling(maxH) + 2);
         }
@@ -3372,6 +3398,14 @@ namespace ProceduralTerrain
                         // Smoothstep the Y blend like XZ (bfx/bfz) → C1-continuous across coarse-Y levels, killing the
                         // slope-discontinuity creases that read as horizontal terraces on steep surfaces at coarseY>1.
                         combined = lo + (hi - lo) * Mathf.SmoothStep(0f, 1f, fyc);
+                        // FULL-RES SURFACE: the coarse running field rebuilt the base surface from per-CELL heights
+                        // (_composeHCell), bilinearly upsampled → XZ facets/terraces on smooth surfaces (calderas).
+                        // Shift the whole column so its base surface lands at the EXACT per-column composed height
+                        // (effectiveH), while the 3D SDF deltas (blobs/tunnels) ride along at correct relative depth.
+                        // This is the general version of the surface-anchored baselineCorr — kills surface terracing
+                        // even when 3D modes share the zone (so heightmap features stay smooth under blobs/tunnels).
+                        if (Plugin._surfaceFullRes)
+                            combined += BL(_composeHCell!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz) - effectiveH;
                         // PER-MODE floor, applied PER COLUMN: bilinear the per-cell floor Y and intersect the carve with
                         // the half-space above it. Smooth (no coarse-cell terraces) because the floor height is BL'd per
                         // column, matching how the surface is evaluated. Inactive cells carry NoModeFloor → no clamp.
@@ -3643,6 +3677,21 @@ namespace ProceduralTerrain
             // Reject = either averaged tilt too steep OR footprint drops away under the base (cliff-edge dangle).
             // Force a horizontal normal so vanilla's own tilt gate drops the tree; otherwise orient to the slope.
             normal = reject ? new Vector3(1f, 0f, 0f) : n;
+
+            // DUNE TREE-CULL: dunes are wind-scoured sand → thin the trees. Cull probability scales with dune height
+            // (DeltaAt is ~0 off dunes / on calderas, so this only touches actual dunes). Deterministic by position.
+            if (!reject && Plugin._duneTreeCull > 0f)
+            {
+                float dune = DunesHeightmap.DeltaAt(p.x, p.z, WorldGenerator.instance);
+                if (dune > 2f)
+                {
+                    float cullP = Plugin._duneTreeCull * Mathf.Clamp01((dune - 2f) / 14f);   // 0 at 2m dune → full by ~16m
+                    uint hh = (uint)(Mathf.RoundToInt(p.x) * 73856093) ^ (uint)(Mathf.RoundToInt(p.z) * 19349663) ^ 0x9E3779B9u;
+                    hh ^= hh >> 13; hh *= 2246822519u; hh ^= hh >> 16;
+                    if ((hh & 0xFFFFFF) / 16777215f < cullP) { normal = new Vector3(1f, 0f, 0f);
+                        if (diag) { _diag++; Plugin.Log.LogInfo($"[PT-veg] DUNE-CULL ({p.x:F0},{p.z:F0}) dune={dune:F1} p={cullP:F2}"); } }
+                }
+            }
             if (diag) { _diag++; Plugin.Log.LogInfo($"[PT-veg] CONFORM ({p.x:F0},{p.z:F0}) snapY {oldY:F1}→{sh:F1} n.y={n.y:F2} {(reject ? "REJECT" : "keep")}"); }
         }
     }
@@ -3676,11 +3725,22 @@ namespace ProceduralTerrain
             typeof(ZoneSystem).GetMethod("SpawnLocation",
                 BindingFlags.NonPublic | BindingFlags.Instance);
 
-        static void Prefix(ref Vector3 pos)
+        static void Prefix(ZoneSystem.ZoneLocation location, ref Vector3 pos)
         {
-            if (!Plugin._conformLocations) return;                   // off → pure vanilla Y (XZ never changes either way)
             var wg = WorldGenerator.instance;
             if (wg == null) return;
+            // BURIED RUINS: a configured set of location types land on the RAW VANILLA surface (below any heightmap
+            // feature). Combined with their exclusion from protection, the dunes then pile over them → buried. Read
+            // vanilla under the canvas guard (GetBiomeHeight postfix early-outs → pre-PT height). Pure placement.
+            if (location != null && Plugin._buriedLocHashes.Count > 0
+                && Plugin._buriedLocHashes.Contains(StringExtensionMethods.GetStableHashCode(location.m_prefabName)))
+            {
+                bool wasIn = Plugin._inCanvas; Plugin._inCanvas = true;
+                try { pos.y = wg.GetHeight(pos.x, pos.z); }
+                finally { Plugin._inCanvas = wasIn; }
+                return;
+            }
+            if (!Plugin._conformLocations) return;                   // off → pure vanilla Y (XZ never changes either way)
             // Conform the prefab onto the composed macro surface (UP and DOWN — so a ruin drops INTO a caldera bowl).
             // Use ComposedSurfaceHeight (exact, per-point, seam-accurate) — NOT ComposedSurfaceSample, which steps up
             // toward the dominant biome at seams and floated pads high ("looked terrible"). Matches the groundwork re-base.

@@ -744,6 +744,7 @@ namespace ProceduralTerrain
         // ── Debug flags ───────────────────────────────────────────────────────────
         internal static volatile bool _disableVegetation;
         internal static bool  _vegetationConform = true;   // snap vegetation to the voxel surface + reject steep/overhung spots (vanilla placement rides the 2.5D heightmap, blind to our 3D terrain)
+        internal static float _duneTreeCull = 0.7f;        // 0..1 max fraction of trees culled on dunes (scales with dune height); 0 = off
         internal static float _vegMaxTilt        = 30f;    // reject vegetation where the voxel surface is steeper than this (degrees); covers "flat enough to hide the trunk base"
         internal static float _vegSupportRadius   = 2.5f;   // footprint radius (m) for the 8-direction support ring; ground must not fall away past maxTilt within this of the trunk base
         // Per-zone EFFECTIVE conform params: default to the globals above, overridden per-biome in the veg Prefix

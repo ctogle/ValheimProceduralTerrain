@@ -16,6 +16,10 @@ namespace ProceduralTerrain
     {
         internal static float LocFadeR = 20f; // MIN fade band (m) outside the exterior radius — vanilla→PT blend; actual = max(this, extR*2) via LocFade ([Location] locFadeDist)
 
+        // BURIED RUINS: location TYPE hashes (GetStableHashCode of m_prefabName) that land on the VANILLA base height
+        // and are kept OUT of protection, so a heightmap feature (dunes) buries them. Pure placement — no mode convention.
+        internal static readonly HashSet<int> _buriedLocHashes = new();
+
         // ── Location cache ────────────────────────────────────────────────────────
         static List<(Vector3 pos, float extR, int hash)> ReadLocationInstances()
         {
@@ -56,8 +60,13 @@ namespace ProceduralTerrain
             var entries = ReadLocationInstances();
             if (entries.Count == 0) return;
             _locationPositions.Clear();
-            foreach (var (pos, extR, _) in entries)
+            int buried = 0;
+            foreach (var (pos, extR, hash) in entries)
+            {
+                if (_buriedLocHashes.Contains(hash)) { buried++; continue; }   // buried ruins: NOT protected → dunes cover them
                 _locationPositions.Add((new Vector2(pos.x, pos.z), extR));
+            }
+            if (buried > 0) Log.LogInfo($"[ProceduralTerrain] {buried} buried-type location(s) excluded from protection.");
             _locationsCached  = true;
             _hotReloadPending = true;
             Log.LogInfo($"[ProceduralTerrain] Location cache built: {_locationPositions.Count} location(s) loaded.");

@@ -575,13 +575,24 @@ namespace ProceduralTerrain
             {
                 float crestR = RimCrestFrac * rad;
                 float dcx = c.x - zc.x, dcz = c.y - zc.z, dC = Mathf.Sqrt(dcx * dcx + dcz * dcz);
-                if (dC - crestR > half * 2f) continue;              // this zone can't touch the ring — skip the site
+                if (dC - 0.85f * rad > half * 2f) continue;         // the rim band can't reach this zone — skip the site
                 int nseg = Mathf.Max(16, Mathf.RoundToInt(2f * Mathf.PI * crestR / step));
+                float r0 = 0.40f * rad, r1 = 0.85f * rad;           // radial band the warped/scalloped/lopsided crest lives in
                 for (int k = 0; k < nseg; k++)
                 {
                     float ang = k * (Mathf.PI * 2f / nseg);
-                    float px = c.x + crestR * Mathf.Cos(ang), pz = c.y + crestR * Mathf.Sin(ang);
-                    if (px < zc.x - half || px >= zc.x + half || pz < zc.z - half || pz >= zc.z + half) continue;   // one zone owns each point
+                    float ca = Mathf.Cos(ang), sa = Mathf.Sin(ang);
+                    // ANALYTICAL RIDGE: march a radial from the centre and take the height MAX — that's the true crest
+                    // at this angle, including all warp/scallop/ring-wobble/lopsided/teeth (GetHeight carries the full
+                    // composed caldera). No coupling to caldera internals.
+                    float bestH = -1e9f, bestR = crestR;
+                    for (float rr = r0; rr <= r1; rr += 4f)
+                    {
+                        float hh = wg.GetHeight(c.x + rr * ca, c.y + rr * sa);
+                        if (hh > bestH) { bestH = hh; bestR = rr; }
+                    }
+                    float px = c.x + bestR * ca, pz = c.y + bestR * sa;
+                    if (px < zc.x - half || px >= zc.x + half || pz < zc.z - half || pz >= zc.z + half) continue;   // one zone owns each crest point
                     int hx = Mathf.RoundToInt(px), hz = Mathf.RoundToInt(pz);
                     if (rule.ClusterFreq > 0f && Plugin._noisePool != null &&
                         Plugin._noisePool[1].GetNoise(px * rule.ClusterFreq, 0f, pz * rule.ClusterFreq) < rule.ClusterThresh) continue;

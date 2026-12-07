@@ -61,7 +61,7 @@ namespace ProceduralTerrain
             ("incisionm",      0.5f),   // 33 stream-power area exponent
             ("accumpow",       1.3f),   // 34 MFD slope exponent (flow spreading)
             ("blurpasses",     2f),     // 35 incision blur passes (de-grid)
-            ("bakeres",        3f),     // 36 erosion patch cell size (m) — crispness vs bake cost
+            ("bakeres",        6f),     // 36 erosion patch cell size (m) — 6 keeps builds fast (~4x fewer cells than 3)
             // --- placement / flood ---
             ("containmargin",  100f),   // 37 AshLands required beyond rim+apron before a caldera is allowed
             ("floodchance",    0.4f),   // 38 probability the floor drops below sea/lava → pool
@@ -72,11 +72,12 @@ namespace ProceduralTerrain
             ("toothsharp",     4f),     // 43 tooth narrowness (higher = sharper spikes)
             ("toothcover",     0.5f),   // 44 fraction of the rim that has teeth (clustered croppings)
             ("toothradwidth",  10f),    // 45 radial extent of a tooth (m) — radial crag
-            ("lavalevel",      30f),    // 46 lava line (m): our surface below this → molten; above → dry rock
+            ("lavachance",     0.4f),   // 46 fraction of RAISED (above-sea) calderas whose basin floor is molten
             ("crustdepth",     3f),     // 47 cooled-lava crust: crack depth on the basin floor (m, 0 = off)
             ("crustcell",      24f),    // 48 crust plate size (m)
             ("crustbuckle",    1.3f),   // 49 per-plate height variation (m) — buckled crust
             ("crustwarp",      6f),     // 50 crust domain-warp (m) — organic non-grid plates
+            ("lavafill",       6f),     // 51 lava-lake depth above the basin floor (m)
         };
         protected override (string name, float def)[] ParamSpec => _spec;
 
@@ -96,7 +97,15 @@ namespace ProceduralTerrain
             public int blur;
         }
 
-        [System.ThreadStatic] static List<(Vector2 pos, float rad)>? _scratch;
+        // COARSE-CELL site cache: calderas are km-scale, so the nearby-site set is identical across a 32m cell. SitesNear
+        // (its per-candidate GetBiome gate) was the invade hot-path — running per terrain sample, worldwide. Cache the
+        // result per coarse cell (single-entry, thread-static) → consecutive samples in a zone hit instead of re-scanning.
+        const int CoarseShift = 6;   // 64 m cells (fewer site-cache misses; calderas are km-scale so lossless)
+        sealed class SiteCache { public int cx = int.MinValue, cz; public readonly List<(Vector2 pos, float rad)> sites = new(); }
+        // PER-MODE cache (keyed by PipelineIndex) — the two caldera instances (AshLands + ocean) must NOT share, or
+        // whichever runs second reuses the other's cell list and its own calderas vanish. Thread-static → per worker.
+        [System.ThreadStatic] static Dictionary<int, SiteCache>? _siteCaches;
+        internal static long _sitesHit, _sitesMiss;   // perf counters (approx; diagnostics)
 
         public override float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P)
         {
@@ -104,14 +113,23 @@ namespace ProceduralTerrain
             float outerReach = Mathf.Max(1.05f, P[18]);
             float warpAmp = P[25], containMargin = P[37], floodChance = P[38], floodDepth = P[39];
 
-            var sites = _scratch ??= new List<(Vector2 pos, float rad)>();
-            sites.Clear();
-            // Scan out to the FULL footprint (apron = radMax*outerReach + warp), not just radMax, or a point on the far
-            // apron won't find its own caldera → the feature hard-clips mid-apron at ~2*radMax. This covers the whole reach.
-            float scanR = radMax * outerReach + warpAmp;
-            int vmask = EnabledBiomeMask();
-            CalderaPathSource.SitesNear(new Vector2(wx, wz), scanR, spacing, radMin, radMax, wg, vmask,
-                                        sites, null, containMargin, outerReach, warpAmp);
+            int ccx = Mathf.FloorToInt(wx) >> CoarseShift, ccz = Mathf.FloorToInt(wz) >> CoarseShift;
+            var caches = _siteCaches ??= new Dictionary<int, SiteCache>();
+            if (!caches.TryGetValue(PipelineIndex, out var sc)) { sc = new SiteCache(); caches[PipelineIndex] = sc; }
+            var sites = sc.sites;
+            if (sc.cx == ccx && sc.cz == ccz) { _sitesHit++; }   // same coarse cell, same mode → reuse cached sites
+            else
+            {
+                _sitesMiss++;
+                if (_sitesMiss % 20000 == 0)
+                    Plugin.Log.LogWarning($"[PT-perf] site-cache hit={_sitesHit} miss={_sitesMiss} ({100.0 * _sitesHit / System.Math.Max(1, _sitesHit + _sitesMiss):F1}% cached) | erosion builds={_erosionBuilds} total={_erosionMs}ms");
+                sites.Clear();
+                float cellCx = (ccx << CoarseShift) + (1 << (CoarseShift - 1)), cellCz = (ccz << CoarseShift) + (1 << (CoarseShift - 1));
+                float scanR = radMax * outerReach + warpAmp + (1 << CoarseShift);   // +cell so cell-edge points are covered
+                CalderaPathSource.SitesNear(new Vector2(cellCx, cellCz), scanR, spacing, radMin, radMax, wg, EnabledBiomeMask(),
+                                            sites, null, containMargin, outerReach, warpAmp);
+                sc.cx = ccx; sc.cz = ccz;
+            }
             if (sites.Count == 0) return baseH;
             float bestD2 = float.MaxValue, bestR = 0f; Vector2 bestC = default;
             for (int i = 0; i < sites.Count; i++)
@@ -131,17 +149,33 @@ namespace ProceduralTerrain
             float h = Profile(wx, wz, in cp, baseH, out _, true);
             float ov = SampleOverlay(in cp, in ero, wg, wx, wz);
             float surf = h + ov;
-            // (biome-edge fade is now applied generically in HeightmapMode.ApplyAll for every heightmap mode)
+            if (HeightmapMode._anomalyN < 40 && (float.IsNaN(surf) || float.IsInfinity(surf) || Mathf.Abs(surf - baseH) > 400f))   // break it down: profile vs overlay vs datum
+            {
+                HeightmapMode._anomalyN++;
+                Plugin.Log.LogWarning($"[PT-caldera-anom] @({wx:F0},{wz:F0}) profile={h} overlay={ov} datum={cp.datum:F1} baseRise={cp.baseRise:F1} R={cp.R:F0} bestD2={bestD2:F0} baseH={baseH:F1} floods={cp.floods}");
+            }
 
-            // LAVA MASK: within the footprint we OWN the lava paint (vanilla computed its alpha from the un-injected
-            // low terrain, so it smears lava over what we then raised into rims/aprons). Paint by OUR height vs the
-            // lava line: molten where our surface sits below it (flooded bowls, low eroded channels), dry rock above
-            // (walls, rim, raised apron). Outside the footprint we leave vanilla untouched (-1).
-            float featR = cp.Reff;
-            if (bestD2 < featR * featR) _lavaA = surf < P[46] ? 1f : 0f;
+            // LAVA MASK. Within the footprint we OWN the paint (else vanilla smears lava on what we raised, since it
+            // computed alpha from the un-injected low terrain). Default = SUPPRESS (0 = dry rock) across the footprint.
+            // Positive lava ONLY on SOME calderas' RAISED (above-sea) basin floors — a molten crater lake perched up in
+            // the massif. NEVER in below-sea / flooded basins (those read as natural water, not our paint).
+            float lavaChance = P[46], lavaFill = P[51];
+            if (bestD2 < cp.Reff * cp.Reff)
+            {
+                _lavaA = 0f;
+                float floorH = cp.datum - cp.bowlD;
+                bool isLava = !cp.floods && floorH > SeaLevel && Hash01(cp.hx, cp.hz, 31) < lavaChance;
+                if (isLava)
+                {
+                    float bowlR = cp.rimFrac * cp.R;
+                    if (bestD2 <= bowlR * bowlR && surf <= floorH + lavaFill) _lavaA = 1f;   // lava lake on the raised floor
+                }
+            }
 
             return Mathf.Lerp(baseH, surf, Mathf.Clamp01(weight));
         }
+
+        public override bool Invades => true;   // calderas are giant landmarks — cross into adjacent biomes
 
         // lava mask signal: -1 = leave vanilla, else write this alpha. Reset per canvas call, set during Compose.
         [System.ThreadStatic] static float _lavaA;
@@ -274,8 +308,11 @@ namespace ProceduralTerrain
             return (a * (1 - fx) + b * fx) * (1 - fz) + (c * (1 - fx) + d * fx) * fz;
         }
 
+        internal static long _erosionBuilds, _erosionMs;   // perf counters (diagnostics)
+        static int _erosionLog;
         static Patch BuildPatch(in CP cp, in ERO ero, WorldGenerator wg)
         {
+            var _sw = System.Diagnostics.Stopwatch.StartNew();
             const float warpR = 34f, warpF = 0.011f, farFall = 0.02f;
             float ext = cp.R * cp.outerReach * 1.12f + cp.warpAmp + 4f;
             int N = Mathf.Clamp(Mathf.RoundToInt(2f * ext / ero.bakeRes), 64, 900);
@@ -298,6 +335,8 @@ namespace ProceduralTerrain
             var delta = FlowErosion.Erode(vis, route, mask, N, ero.K, ero.mExp, ero.accumPow, ero.blur);
             var ovg = new float[n];
             for (int i = 0; i < n; i++) ovg[i] = vis[i] + delta[i] - prof[i];   // = roughness + incision (datum-relative)
+            _sw.Stop(); _erosionBuilds++; _erosionMs += _sw.ElapsedMilliseconds;
+            if (_erosionLog < 30) { _erosionLog++; Plugin.Log.LogWarning($"[PT-perf] erosion build #{_erosionBuilds} N={N} ({N * N} cells) = {_sw.ElapsedMilliseconds}ms @({cp.cx:F0},{cp.cz:F0})"); }
             return new Patch { ov = ovg, N = N, cell = cell, ox = ox, oz = oz };
         }
 

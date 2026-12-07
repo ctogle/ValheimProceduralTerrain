@@ -34,28 +34,67 @@ namespace ProceduralTerrain
             if (wg == null) return h;
             var pipe = Plugin._pipeline;
             if (pipe == null || pipe.Length == 0) return h;
-            if (!Plugin._biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp) || bp == null) return h;
+            // WORLD-EDGE FADE: past the playable radius vanilla's edge height-falloff goes extreme; a feature out there
+            // hangs off the rim and blows up the carve (zone saturates / corks). Drop all heightmap features before the
+            // edge and taper the last band so nothing clips the world rim.
+            float d2 = wx * wx + wz * wz;
+            if (d2 >= WorldEdgeRadius * WorldEdgeRadius) return h;
+            Plugin._biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp);   // may be null for unmodified biomes
             VanillaBase = h;   // snapshot vanilla so later modes can see how much EARLIER modes already displaced the surface
             for (int k = 0; k < pipe.Length; k++)
             {
                 if (pipe[k] is not HeightmapMode hm) continue;
                 int mi = hm.PipelineIndex;
-                if (mi < 0 || mi >= bp.Length) continue;
-                var P = bp[mi];
-                if (P == null || P.Length == 0 || P[0] <= 0f) continue;   // mode absent/off in this biome (amplitude gate)
-                float before = h;
-                float after = hm.Compose(before, wx, wz, wg, P);
-                // GENERAL biome-edge fade: where a mode actually contributed near its biome boundary, taper its delta
-                // to 0 across the edge instead of hard-clipping where the mode isn't enabled (ocean calderas bleed into
-                // a coast; dunes fade at the AshLands edge). No-op in biome interiors (cheap GetBiomeArea gate).
-                if (after != before)
+                if (mi < 0) continue;
+                float[]? P = (bp != null && mi < bp.Length) ? bp[mi] : null;
+                if (P == null || P.Length == 0 || P[0] <= 0f)
                 {
-                    float ef = BiomeEdgeFade(wx, wz, wg, hm.EnabledBiomeMask());
-                    if (ef < 1f) after = before + (after - before) * ef;
+                    // Not enabled in THIS biome. INVADING modes (big landmark calderas) run anyway using their SEED-biome
+                    // params — centres still seed only in the seed biome (SitesNear gate), but the footprint crosses out
+                    // into adjacent biomes as a whole landform. Non-invading modes just skip here.
+                    if (!hm.Invades) continue;
+                    P = hm.SeedParams();
+                    if (P == null || P.Length == 0 || P[0] <= 0f) continue;
                 }
-                h = after;
+                float before = h;
+                h = hm.Compose(before, wx, wz, wg, P);
+                // measure over/underflow: NaN/Inf OR an implausible DELTA from vanilla (a caldera can't move the surface
+                // ~400m+). A −900m datum is finite and small-magnitude but still explodes ComputeYBounds → cork.
+                if (_anomalyN < 40 && (float.IsNaN(h) || float.IsInfinity(h) || Mathf.Abs(h - VanillaBase) > 400f) && !IsBad(before))
+                {
+                    _anomalyN++;
+                    Plugin.Log.LogWarning($"[PT-anomaly] {hm.GetType().Name} @({wx:F0},{wz:F0}) biome={wg.GetBiome(wx, wz)} invade={hm.Invades}: {before:F1} -> {h} (Δ{h - before:F1}) | vanilla={VanillaBase:F1}");
+                }
             }
+            // taper the composed delta to zero across the last band before the world edge
+            float ef = (WorldEdgeRadius - Mathf.Sqrt(d2)) / WorldEdgeFade;
+            if (ef < 1f) { ef = ef < 0f ? 0f : ef; ef = ef * ef * (3f - 2f * ef); h = VanillaBase + (h - VanillaBase) * ef; }
             return h;
+        }
+
+        // Valheim playable radius ≈ 10000 (edge falloff beyond); fade heightmap features out over the last band.
+        const float WorldEdgeRadius = 10000f;
+        const float WorldEdgeFade   = 500f;
+
+        // numerical-anomaly measurement (over/underflow hunt): rate-limited so a bad zone doesn't spam the log.
+        internal static int _anomalyN;
+        internal static bool IsBad(float v) => float.IsNaN(v) || float.IsInfinity(v) || v > 1e5f || v < -1e5f;
+
+        // Whether this mode INVADES across biome boundaries (applies wherever its footprint reaches, not just in the
+        // biomes it's enabled in). Calderas override this → giant landmarks that cross into adjacent biomes.
+        public virtual bool Invades => false;
+
+        // The param block from the (first) biome this mode is enabled in — used by invading modes to compose in a
+        // biome where the mode isn't locally enabled.
+        internal float[]? SeedParams()
+        {
+            int mi = PipelineIndex;
+            foreach (var kv in Plugin._biomeParams)
+            {
+                var bp = kv.Value;
+                if (bp != null && mi >= 0 && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) return bp[mi];
+            }
+            return null;
         }
 
         // Vanilla (un-composed) height at the current column, set by ApplyAll before any mode runs. Lets a later mode
@@ -72,20 +111,6 @@ namespace ProceduralTerrain
                 if (bp != null && mi >= 0 && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) m |= (int)kv.Key;
             }
             return m;
-        }
-
-        // 1 fully inside an in-mask biome → 0 across the edge. Gated on GetBiomeArea==Edge so interiors pay ~nothing.
-        internal static float BiomeEdgeFade(float wx, float wz, WorldGenerator wg, int mask)
-        {
-            if (mask == 0) return 1f;
-            if (wg.GetBiomeArea(new Vector3(wx, 0f, wz)) != Heightmap.BiomeArea.Edge) return 1f;
-            int inb = 0; const int N = 6; const float rr = 40f;
-            for (int i = 0; i < N; i++)
-            {
-                float a = i * (6.2831853f / N);
-                if ((mask & (int)wg.GetBiome(wx + rr * Mathf.Cos(a), wz + rr * Mathf.Sin(a))) != 0) inb++;
-            }
-            float t = inb / (float)N; return t * t * (3f - 2f * t);
         }
     }
 }

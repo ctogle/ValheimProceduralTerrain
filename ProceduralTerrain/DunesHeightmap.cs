@@ -68,6 +68,28 @@ namespace ProceduralTerrain
             return 1f - Mathf.Pow(Mathf.Abs(2f * h0 - 1f), pinch);                   // knife-edge crest, 0..1
         }
 
+        // The DUNE mode's own height contribution at (wx,wz) — runs the heightmap chain so reliefclear sees the prior
+        // caldera displacement (→ ~0 on calderas). Used by the vegetation dune-cull. Gen-time cost (cached calderas).
+        internal static float DeltaAt(float wx, float wz, WorldGenerator wg)
+        {
+            var pipe = Plugin._pipeline; if (pipe == null || wg == null) return 0f;
+            if (wx * wx + wz * wz >= 1e8f) return 0f;                            // past world edge → no features
+            Plugin._biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp);
+            float h; bool was = Plugin._inCanvas; Plugin._inCanvas = true;
+            try { h = wg.GetHeight(wx, wz); } finally { Plugin._inCanvas = was; }  // raw vanilla start
+            VanillaBase = h;
+            for (int k = 0; k < pipe.Length; k++)
+            {
+                if (pipe[k] is not HeightmapMode hm) continue;
+                int mi = hm.PipelineIndex; if (mi < 0) continue;
+                float[]? P = (bp != null && mi < bp.Length) ? bp[mi] : null;
+                if (P == null || P.Length == 0 || P[0] <= 0f) { if (!hm.Invades) continue; P = hm.SeedParams(); if (P == null || P.Length == 0 || P[0] <= 0f) continue; }
+                float before = h; h = hm.Compose(before, wx, wz, wg, P);
+                if (hm is DunesHeightmap) return h - before;                     // this mode's own delta (correct reliefclear)
+            }
+            return 0f;
+        }
+
         public override void BakeColumn(ref CarveBuffers cb, in BakeCellArgs args)
         {
             var outCol = cb.bkModeAux![PipelineIndex][0];

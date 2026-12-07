@@ -50,9 +50,13 @@ namespace ProceduralTerrain
                 }
             }
             // ---- order cells high -> low by filled height ----
+            // Key-based sort (Array.Sort(keys, items) → fast primitive introsort) instead of a delegate comparator,
+            // which fired millions of virtual calls on a big grid (dominated the ~690ms build time). Sort ascending by
+            // -filled = descending by filled.
             var order = new int[n];
-            for (int i = 0; i < n; i++) order[i] = i;
-            Array.Sort(order, (a, b) => filled[b].CompareTo(filled[a]));
+            var keys = new float[n];
+            for (int i = 0; i < n; i++) { order[i] = i; keys[i] = -filled[i]; }
+            Array.Sort(keys, order);
             // ---- MFD accumulation ----
             var area = new float[n];
             for (int i = 0; i < n; i++) area[i] = 1f;

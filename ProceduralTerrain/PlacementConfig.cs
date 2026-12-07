@@ -81,6 +81,8 @@ namespace ProceduralTerrain
                             _vegMaxTilt = Mathf.Clamp(vmt, 0f, 90f);
                         else if (k == "supportradius" && float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float vsr))
                             _vegSupportRadius = Mathf.Clamp(vsr, 0.5f, 8f);
+                        else if (k == "dunetreecull" && float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float dtc))
+                            _duneTreeCull = Mathf.Clamp01(dtc);
                     }
                 }
                 else if (secName.Equals("Location", StringComparison.OrdinalIgnoreCase))
@@ -102,6 +104,15 @@ namespace ProceduralTerrain
                             LocProtectR = Mathf.Max(0f, lmr);
                         else if (k == "conformlocations")
                             _conformLocations = !(v == "0" || v == "off" || v == "false");
+                        else if (k == "burytypes")   // BURIED RUINS: these location types land on the VANILLA base height
+                        {                            // (below the dunes) and are excluded from protection → dunes bury them.
+                            _buriedLocHashes.Clear();
+                            foreach (var name in v.Split(','))
+                            {
+                                var n = name.Trim();
+                                if (n.Length > 0) _buriedLocHashes.Add(StringExtensionMethods.GetStableHashCode(n));
+                            }
+                        }
                     }
                 }
             }
