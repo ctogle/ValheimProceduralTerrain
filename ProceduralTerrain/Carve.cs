@@ -193,6 +193,13 @@ namespace ProceduralTerrain
             // folded into GroundHeight and must be composed inside the coarse path).
             bool any3dActive = anyPipelineActive &&
                 _pipeline.Any(m => !(m is HeightmapMode) && _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
+            // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
+            if (Plugin._bakeCheckRemaining > 0)
+            {
+                if (Plugin._dbgSurfH == null || Plugin._dbgSurfH.Length < bw * bw) Plugin._dbgSurfH = new float[bw * bw];
+                System.Array.Fill(Plugin._dbgSurfH, float.NaN);
+            }
+            else Plugin._dbgSurfH = null;
             if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
                 FillPhase1(buf, bw, bh, extLo, s, ox, oz, overlap, wg, cw4, nearbyLocs, heightGrid);
             else
@@ -2600,7 +2607,12 @@ namespace ProceduralTerrain
                                 case "max":       if (sdf > r) r = sdf; break;
                                 case "add":       r += sdf - (worldY - hCell); break;
                                 case "subtract":  r -= sdf - (worldY - hCell); break;
-                                default:          if (sdf < r) r = sdf; break; // "min"
+                                // "min" = union (add solid). The mode's aux is SOLID-ONLY (negative below its surface,
+                                // 0 above). Plain min(r, aux) clamps the AIR side (positive r above the surface) down to
+                                // 0 wherever aux==0 → the zero-crossing snaps to the first 0-voxel = integer Y = terracing.
+                                // Guard: only deepen toward solid where the mode actually has solid (aux<0); leave air as
+                                // the running field's true positive distance. (A union can never legitimately raise air.)
+                                default:          if (sdf < r && sdf < 0f) r = sdf; break; // "min"
                             }
                         }
                     }
@@ -3124,6 +3136,7 @@ namespace ProceduralTerrain
                     h = heightGrid[ix, iz] * s;                                   // owned: Voxheim heights (groundwork baked in)
                 else
                     h = wg != null ? GroundHeight((ox - overlap + cx) * s, (oz - overlap + cz) * s, wg) : 0f;  // skirt: vanilla
+                if (Plugin._dbgSurfH != null && cx * bw + cz < Plugin._dbgSurfH.Length) Plugin._dbgSurfH[cx * bw + cz] = h;
                 for (int cy = 0; cy < bh; cy++)
                     buf[(cx * bh + cy) * bw + cz] = (extLo + cy) * s - h;         // SDF: >0 air above the surface, <0 solid below
             }
@@ -3278,6 +3291,7 @@ namespace ProceduralTerrain
             int pLen2 = pipeline.Length;
             int cv = CellVox;               // voxels per coarse cell (coarseMult knob)
             float invCv = 1f / cv;
+            if (Plugin._bakeCheckRemaining > 0) { Plugin._dbgCellXZ = cv; Plugin._dbgCellY = CellVoxY; }   // pt_bakecheck: record reconstruction res
             if (Plugin._modeColCtx == null || Plugin._modeColCtx.Length < pLen2)
                 Plugin._modeColCtx = new ModeColCtx[pLen2];
             for (int cx = 0; cx < bw; cx++)
@@ -3318,6 +3332,7 @@ namespace ProceduralTerrain
                 float locSuppress = 0f, locDomeTop = 1e9f;   // dome over the location (1e9 = full column / off)
                 RiverColumn(worldX, worldZ, wg, out float riverSuppress, out float riverDomeTop);   // per-column strength + dome top; band applied per-voxel below
                 float effectiveH = h;
+                if (Plugin._dbgSurfH != null && cx * bw + cz < Plugin._dbgSurfH.Length) Plugin._dbgSurfH[cx * bw + cz] = effectiveH;   // pt_bakecheck: compose-path surface height
                 // STATUS QUO protection = fade PT terrain back toward the vanilla location pad (the bubble). RIDE-COMPOSED
                 // (conformLocations) deliberately SKIPS this fade so the composed PT surface stays at the location and the
                 // groundwork pad (re-based to composed) rides on top. Gated → conform OFF is byte-for-byte the old path.

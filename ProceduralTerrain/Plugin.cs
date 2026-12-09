@@ -1073,6 +1073,8 @@ namespace ProceduralTerrain
         // Per-cell governing PER-MODE floor Y (max across modes that set a per-mode floordepth), recorded during the
         // mode aux passes. Applied PER COLUMN (bilinear) in the compose so the floor is smooth, not coarse-cell-stepped.
         [ThreadStatic] internal static float[]? _composeModeFloorY;
+        [ThreadStatic] internal static float[]? _dbgSurfH;   // pt_bakecheck: per-column surface height the carve actually used (VanillaFill h / compose effectiveH), bw*bw, NaN=unset
+        [ThreadStatic] internal static int _dbgCellXZ, _dbgCellY;   // pt_bakecheck: the CellVox XZ/Y the compose actually ran at
         internal const float NoModeFloor = -1e9f;
         internal static void RecordModeFloor(int cell, float floorY)
         {
@@ -1204,6 +1206,12 @@ namespace ProceduralTerrain
         // neighbour just gets recomputed on demand by EnsureFixpoint (already the miss path), so bounding is safe.
         static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _zoneFaceOrder = new();
         const int ZoneFaceCap = 1024;
+
+        // m_heights surface-write queue: the generator (PTGenerator.Generate, main-thread today / worker-thread once
+        // bogey flips the off-thread attribute) enqueues a zone center; the main-thread pump (Update) drains it and
+        // writes PT's carved surface into the vanilla Heightmap. Keeps the Unity calls off the worker-bound path.
+        static readonly System.Collections.Concurrent.ConcurrentQueue<Vector3> _mheightsWriteQueue = new();
+        internal static void EnqueueHeightmapWrite(float cx, float cy, float cz) => _mheightsWriteQueue.Enqueue(new Vector3(cx, cy, cz));
         internal static void PutZoneFace((int, int) key, ZoneFaceCache c)
         {
             _zoneFaceCache[key] = c;
@@ -1307,6 +1315,13 @@ namespace ProceduralTerrain
             {
                 _dumpZonesRemaining = 9;
                 Log.LogInfo("[ProceduralTerrain] Will dump next 9 zones to voxcaves_dump_*.json");
+            });
+            new Terminal.ConsoleCommand("pt_bakecheck", "pt_bakecheck [n] — round-trip validate the next n baked zones (default 9): store each column's live SDF to crossings, hydrate it back, and report where the served surface diverges from the live surface (isolates bake store/hydrate corruption → terracing/corking). Per-zone summary in the log + per-column CSV bakecheck_<ox>_<oz>.csv. Trigger a bake (roam with rolling bake, or pt_bake) to populate.", args =>
+            {
+                int n = 9;
+                if (args.Length >= 2 && int.TryParse(args[1], out int v) && v > 0) n = v;
+                _bakeCheckRemaining = n;
+                Log.LogInfo($"[ProceduralTerrain] Will round-trip-validate the next {n} baked zone(s) → [PT-bakecheck] log + bakecheck_*.csv");
             });
             new Terminal.ConsoleCommand("pt_probe", "pt_probe [x z] — print biome blend breakdown + profile params at world pos (default: player pos)", args =>
             {
@@ -2585,6 +2600,7 @@ namespace ProceduralTerrain
         }
 
         internal static int _dumpZonesRemaining = 0;
+        internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
         static int _pollFrame;
         static long _perfLastTs;
@@ -2617,6 +2633,14 @@ namespace ProceduralTerrain
                 _perfGc0 = GC.CollectionCount(0); _perfGc2 = GC.CollectionCount(2);
                 PtPerf.ResetFrame();
             }
+
+            // Drain queued m_heights surface-writes on the MAIN THREAD (the writes do Unity calls that are
+            // main-thread-only). Capped per frame so a burst of freshly-generated zones can't spike one frame;
+            // any backlog catches up over the next frames (the write is a 2D-consumer output, so a frame of lag
+            // is imperceptible). Deferral is safe: Carve populated _surfHCache before the enqueue, so the write
+            // samples the committed surface — a not-yet-ready column just self-skips (TrySampleSurfaceY → false).
+            for (int i = 0; i < 16 && _mheightsWriteQueue.TryDequeue(out var hc); i++)
+                PTGenerator.WritePtSurfaceToHeightmap(hc);
 
             // Self-heal our console commands: the Terminal rebuilds its command table after Awake (and mods may clear
             // it later), dropping ours — re-add whenever they're missing. Cheap (one dict ContainsKey most frames).

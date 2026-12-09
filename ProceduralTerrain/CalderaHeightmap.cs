@@ -78,6 +78,8 @@ namespace ProceduralTerrain
             ("crustbuckle",    1.3f),   // 49 per-plate height variation (m) — buckled crust
             ("crustwarp",      6f),     // 50 crust domain-warp (m) — organic non-grid plates
             ("lavafill",       6f),     // 51 lava-lake depth above the basin floor (m)
+            ("erosionweight",  1f),     // 52 scales the FlowErosion drainage overlay (1 = full, 0 = OFF and skips the patch
+                                        //    build entirely → no per-caldera cost). Per-mode: e.g. ocean off, ashlands on.
         };
         protected override (string name, float def)[] ParamSpec => _spec;
 
@@ -147,7 +149,9 @@ namespace ProceduralTerrain
             };
 
             float h = Profile(wx, wz, in cp, baseH, out _, true);
-            float ov = SampleOverlay(in cp, in ero, wg, wx, wz);
+            // Mode-level erosion gate: 0 → no overlay AND no patch build (the ~250ms/caldera cost vanishes).
+            float erosionWeight = P[52];
+            float ov = erosionWeight > 0f ? SampleOverlay(in cp, in ero, wg, wx, wz) * erosionWeight : 0f;
             float surf = h + ov;
             if (HeightmapMode._anomalyN < 40 && (float.IsNaN(surf) || float.IsInfinity(surf) || Mathf.Abs(surf - baseH) > 400f))   // break it down: profile vs overlay vs datum
             {
@@ -298,8 +302,16 @@ namespace ProceduralTerrain
 
         static float SampleOverlay(in CP cp, in ERO ero, WorldGenerator wg, float wx, float wz)
         {
-            Patch p; long k = Key(cp.hx, cp.hz);
-            lock (_lock) { if (!_cache.TryGetValue(k, out p)) { p = BuildPatch(in cp, in ero, wg); _cache[k] = p; } }
+            long k = Key(cp.hx, cp.hz); Patch p; bool have;
+            lock (_lock) have = _cache.TryGetValue(k, out p);
+            if (!have)
+            {
+                // Build OUTSIDE the lock. Holding the global lock across a 100-260ms build serialized every build and
+                // blocked any other thread's GetHeight on it → the multi-second main-thread freeze. Worst case two
+                // threads build the same patch once (wasteful, not incorrect); the insert below keeps the first.
+                var built = BuildPatch(in cp, in ero, wg);
+                lock (_lock) { if (!_cache.TryGetValue(k, out p)) { _cache[k] = built; p = built; } }
+            }
             float gx = (wx - p.ox) / p.cell - 0.5f, gz = (wz - p.oz) / p.cell - 0.5f;
             int x0 = Mathf.FloorToInt(gx), z0 = Mathf.FloorToInt(gz);
             if (x0 < 0 || z0 < 0 || x0 >= p.N - 1 || z0 >= p.N - 1) return 0f;

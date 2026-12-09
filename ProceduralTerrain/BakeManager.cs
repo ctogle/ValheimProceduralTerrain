@@ -758,6 +758,17 @@ namespace ProceduralTerrain
                 }
             }
 
+            // ROUND-TRIP VALIDATOR (pt_bakecheck): isolate the store→hydrate (stage C/D) corruption. Takes the CLEAN
+            // live float SDF (buf), stores it to crossings exactly as above (incl. the ushort×256 quant + 127 cap),
+            // hydrates it back, and compares the reconstructed surface to the live surface PER COLUMN. Flags corks
+            // (store turns a column solid-to-top) and surface shifts, with the live height so we see ridge/trough
+            // correlation. Worker-thread safe (writes a CSV; no Unity). Only runs for the next N baked zones.
+            if (xmode && Plugin._bakeCheckRemaining > 0)
+            {
+                BakeRoundTripCheck(buf, bw, bh, extLo, s, ox, oz, nsx, nsz, cOrigin, step, dropSkirt, gOrig);
+                System.Threading.Interlocked.Decrement(ref Plugin._bakeCheckRemaining);
+            }
+
             // bw stays the FULL field width (serve-eligibility check + owned math on load); nsx/nsz record the
             // actually-stored grid (owned for step==1, full for step>1).
             var z = new BakeZone {
@@ -790,6 +801,131 @@ namespace ProceduralTerrain
                 }
             }
             else _bakePending[(ox, oz)] = z;
+        }
+
+        // SUB-VOXEL surface position from a crossing set, using the hydrate's parity rule (solid above the highest
+        // crossing = belowSolid XOR (nc odd)). bh-1 if solid to the top (cork), the highest crossing (fractional) if
+        // it ends in air, NaN if all air, bh-1 if all solid. Crossings ascending. No flooring → keeps sub-voxel detail.
+        static float TopSurfPos(System.Collections.Generic.List<float> cross, bool belowSolid, int bh)
+        {
+            int nc = cross.Count;
+            bool aboveSolid = belowSolid ^ ((nc & 1) == 1);
+            if (aboveSolid) return bh - 1f;                                  // solid all the way up → cork
+            if (nc == 0)    return belowSolid ? bh - 1f : float.NaN;
+            return cross[nc - 1];                                            // sub-voxel surface at highest crossing
+        }
+
+        // Round-trip one zone's columns AND dump the full-res carve surface. For each column: live float SDF →
+        // crossings (ushort×256 + 127-cap, exactly as stored) → hydrate → compare (sub-voxel). Dumps EVERY column's
+        // live surface so the full-res carve can be hillshaded offline (is buf itself terraced?). The round-trip
+        // divergence isolates store/hydrate; the snap metric (fraction of surfaces sitting on voxel boundaries)
+        // measures terracing in buf directly, independent of storage.
+        static void BakeRoundTripCheck(float[] buf, int bw, int bh, int extLo, float s,
+                                       int ox, int oz, int nsx, int nsz, int cOrigin, int step, bool dropSkirt, int gOrig)
+        {
+            int nsy = (bh + step - 1) / step;
+            var wg = WorldGenerator.instance;
+            int overlap = _overlap;
+            var live = new System.Collections.Generic.List<float>();
+            var stored = new System.Collections.Generic.List<float>();
+            var sb = new System.Text.StringBuilder();
+            var dbgSurf = Plugin._dbgSurfH;
+            sb.AppendLine("wx,wz,liveY,hydY,divM,rawGetH,carveH,ncTrue,capHit,ushortSat,corkIntroduced");
+            int anom = 0, capHits = 0, satHits = 0, corks = 0, snapped = 0, finite = 0, liveIntRawFloat = 0; float worst = 0f;
+            int worstWx = 0, worstWz = 0; float worstLive = 0f, worstHyd = 0f;
+            for (int xs = 0; xs < nsx; xs++)
+            for (int zs = 0; zs < nsz; zs++)
+            {
+                int cx = dropSkirt ? (gOrig + xs) : Math.Min((cOrigin + xs) * step, bw - 1);
+                int cz = dropSkirt ? (gOrig + zs) : Math.Min((cOrigin + zs) * step, bw - 1);
+                bool belowSolid = buf[(cx * bh + 0) * bw + cz] < 0f;
+                live.Clear(); stored.Clear();
+                int ncTrue = 0; bool sat = false;
+                for (int ys = 1; ys < nsy; ys++)
+                {
+                    float a = buf[(cx * bh + Math.Min((ys - 1) * step, bh - 1)) * bw + cz];
+                    float b = buf[(cx * bh + Math.Min(ys * step, bh - 1)) * bw + cz];
+                    if ((a < 0f) != (b < 0f))
+                    {
+                        float t = (a != b) ? a / (a - b) : 0.5f, pos = (ys - 1) + t;
+                        live.Add(pos); ncTrue++;
+                        if (ncTrue <= 127)                                   // 127-count cap (high bits = sign)
+                        {
+                            int q = (int)Math.Round(pos * 256f);             // ushort×256 fixed-point store+read
+                            if (q < 0) q = 0;
+                            if (q > 65535) { q = 65535; sat = true; }
+                            stored.Add(q / 256f);
+                        }
+                    }
+                }
+                float liveP = TopSurfPos(live, belowSolid, bh);
+                float hydP  = TopSurfPos(stored, belowSolid, bh);
+                float liveY = float.IsNaN(liveP) ? float.NaN : (extLo + liveP) * s;
+                float hydY  = float.IsNaN(hydP)  ? float.NaN : (extLo + hydP)  * s;
+                float div = (float.IsNaN(liveY) || float.IsNaN(hydY))
+                          ? (float.IsNaN(liveY) == float.IsNaN(hydY) ? 0f : 999f)
+                          : Math.Abs(hydY - liveY);
+                bool capHit = ncTrue > 127;
+                bool liveAbove = belowSolid ^ ((ncTrue & 1) == 1);
+                bool hydAbove  = belowSolid ^ ((Math.Min(ncTrue, 127) & 1) == 1);
+                bool corkIntro = hydAbove && !liveAbove;                      // store flips column to solid-to-top
+                // snap metric: is the live surface sitting on a voxel boundary? (terracing in buf → surfaces cluster
+                // at integer voxel positions; smooth terrain → fractional positions spread uniformly)
+                if (!float.IsNaN(liveP))
+                {
+                    finite++;
+                    float frac = liveP - (float)Math.Floor(liveP);
+                    if (frac < 0.08f || frac > 0.92f) snapped++;
+                }
+                if (capHit) capHits++;
+                if (sat) satHits++;
+                if (corkIntro) corks++;
+                if (div > 0.5f) { anom++; if (div > worst) { worst = div; worstWx = ox + cx; worstWz = oz + cz; worstLive = liveY; worstHyd = hydY; } }
+                // SOURCE SPLIT: rawGetH = raw vanilla GetHeight (what the LIVE serve uses via context.Heights). liveY is
+                // already GroundHeight/VanillaHeight.Sample (the BAKE path). SPARSE sample (every 8th col) because each
+                // GetHeight re-runs the caldera canvas compose (SitesNear scan) — calling it per-column stalled the main
+                // thread. If liveY is integer where rawGetH is a float, the snap is in VanillaHeight.Sample/m_baseHeights.
+                float wxw = (ox - overlap + cx) * s, wzw = (oz - overlap + cz) * s;
+                bool sample = wg != null && (xs & 7) == 0 && (zs & 7) == 0;
+                float rawH = sample ? wg.GetHeight(wxw, wzw) : float.NaN;
+                if (sample && !float.IsNaN(liveP) && !float.IsNaN(rawH))
+                {
+                    float lf = liveP - (float)Math.Floor(liveP);
+                    float rf = rawH - (float)Math.Floor(rawH);
+                    if ((lf < 0.02f || lf > 0.98f) && rf > 0.05f && rf < 0.95f) liveIntRawFloat++;
+                }
+                // carveH = the surface the carve actually used (VanillaFill h). If carveH is integer while rawGetH is float,
+                // the integer is injected inside the carve's height path; if carveH==liveY==integer the SDF just reflects it.
+                int di = cx * bw + cz;
+                float carveH = (dbgSurf != null && di >= 0 && di < dbgSurf.Length) ? dbgSurf[di] : float.NaN;
+                // dump EVERY column (full-res carve surface) so the terracing pattern renders offline; rawGetH on samples only
+                sb.AppendLine($"{(int)wxw},{(int)wzw},{liveY:F2},{hydY:F2},{div:F2},{(sample ? rawH.ToString("F2") : "")},{carveH:F2},{ncTrue},{(capHit ? 1 : 0)},{(sat ? 1 : 0)},{(corkIntro ? 1 : 0)}");
+            }
+            int cols = nsx * nsz;
+            float snapPct = finite > 0 ? 100f * snapped / finite : 0f;       // >~40% = buf surface is voxel-terraced
+            string tag = (anom > 0 || capHits > 0 || satHits > 0) ? "ANOM" : "rtCLEAN";
+            Plugin.Log.LogWarning($"[PT-bakecheck] zone({ox},{oz}) {tag} rtDivCols={anom}/{cols} corksIntro={corks} worst={worst:F2}m @({worstWx},{worstWz}) | countCap={capHits} sat={satHits} | SURF-SNAP={snapPct:F0}% liveInt&rawFloat={liveIntRawFloat} vanH={_vanillaHeight} cellXZ={Plugin._dbgCellXZ} cellY={Plugin._dbgCellY} (carveH≈rawGetH but liveY≠→compose recon) extLo={extLo} bh={bh} s={s}");
+            try
+            {
+                string path = System.IO.Path.Combine(Plugin.PTConfigDir, $"bakecheck_{ox}_{oz}.csv");
+                System.IO.File.WriteAllText(path, sb.ToString());
+                // RAW buf SDF for the centre column — see the actual SDF shape (is it a clean linear ramp crossing at
+                // a fractional Y, or a mode-rewritten/stepped profile?). cy, worldY, sdf, + the running-field base worldY-carveH.
+                int ccx = nsx / 2, ccz = nsz / 2;
+                int ccxB = dropSkirt ? (gOrig + ccx) : Math.Min((cOrigin + ccx) * step, bw - 1);
+                int cczB = dropSkirt ? (gOrig + ccz) : Math.Min((cOrigin + ccz) * step, bw - 1);
+                float cch = (dbgSurf != null && ccxB * bw + cczB < dbgSurf.Length) ? dbgSurf[ccxB * bw + cczB] : float.NaN;
+                var cb = new System.Text.StringBuilder();
+                cb.AppendLine($"# zone {ox},{oz} centre col world=({(ox - overlap + ccxB) * s},{(oz - overlap + cczB) * s}) carveH(effectiveH)={cch:F3}");
+                cb.AppendLine("cy,worldY,sdf,baseSDF(worldY-carveH)");
+                for (int cy = 0; cy < bh; cy++)
+                {
+                    float wyv = (extLo + cy) * s, sdf = buf[(ccxB * bh + cy) * bw + cczB];
+                    cb.AppendLine($"{cy},{wyv:F1},{sdf:F3},{(wyv - cch):F3}");
+                }
+                System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, $"bakecol_{ox}_{oz}.csv"), cb.ToString());
+            }
+            catch (Exception e) { Plugin.Log.LogWarning($"[PT-bakecheck] CSV write failed: {e.Message}"); }
         }
 
         // ── Rolling-bake plumbing (called by RollingBake.cs; keeps all file/carve internals here) ──────────────

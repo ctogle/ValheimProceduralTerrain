@@ -370,7 +370,14 @@ namespace ProceduralTerrain
             // transform.position.y, so we store (surfaceY - baseY). Uses the live surfH (TrySampleSurfaceY) = the
             // exact surface real content conforms to. The voxel field regenerates from the ABSOLUTE bake, so this
             // write never feeds back into PT's own generation (base-fill decouple pending for the unbaked path).
-            WritePtSurfaceToHeightmap(context);
+            //
+            // OUTPUT, not input: nothing in PT's generation reads this back, so we QUEUE it for the main-thread pump
+            // (Plugin.Update) rather than doing the Unity calls (FindHeightmap/transform/SetHeight — all main-thread-
+            // only) here. That lifts the last main-thread dependency out of Generate so it can run on the worker
+            // thread; the write itself still happens on the main thread, just no longer inside the worker-bound path.
+            // Enqueue carries the zone center (not the context, which may be worker-owned) and is thread-safe either
+            // way. _surfHCache is already populated by Carve above, so the deferred write samples the same surface.
+            Plugin.EnqueueHeightmapWrite(context.CenterX, context.CenterY, context.CenterZ);
 
             // [0.0.3 diag] per-ZONE serve cost (not frame-aggregated → immune to the PtPerf/HitchMonitor frame-order
             // skew). This runs inside Voxheim's main-thread Activate phase, so a fat line here IS the `activate` hitch.
@@ -383,11 +390,12 @@ namespace ProceduralTerrain
 
         // Write PT's top surface into the zone's vanilla Heightmap.m_heights so 2D consumers inherit it.
         // worldY(vertex) = m_heights[idx] + hmap.transform.position.y  →  m_heights[idx] = surfaceY - baseY.
-        static void WritePtSurfaceToHeightmap(Voxheim.Core.VoxelBaselineContext context)
+        // Main-thread only (FindHeightmap/transform/SetHeight). Drained from Plugin.Update via the write queue.
+        internal static void WritePtSurfaceToHeightmap(Vector3 center)
         {
             try
             {
-                var hm = Heightmap.FindHeightmap(new Vector3(context.CenterX, context.CenterY, context.CenterZ));
+                var hm = Heightmap.FindHeightmap(center);
                 if (hm == null) return;
                 int w = hm.m_width, num = w + 1;         // m_heights is private; write via public SetHeight(x,y,h)
                 var tp = hm.transform.position;
