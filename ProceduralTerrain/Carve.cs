@@ -588,6 +588,8 @@ namespace ProceduralTerrain
                 int cx = ci + overlap, cz = ri + overlap;
                 int col = ci * width + ri;
                 Array.Clear(transHasOvr, 0, bh);
+                int   xCount  = 0;              // sign-crossings in this column
+                float surfVox = float.NaN;      // world-voxel Y of the terrain surface (top crossing), for the clean-heightfield path
                 float av = buf[(cx * bh + (bh - 1)) * bw + cz];
                 for (int cy = bh - 2; cy >= 0; cy--)
                 {
@@ -598,6 +600,8 @@ namespace ProceduralTerrain
                     {
                         float d = av - bv;
                         float t = Mathf.Clamp01(d != 0f ? (-bv) / d : 0.5f);
+                        xCount++;
+                        if (topSurf) surfVox = extLo + cy + t;   // crossing at cy+t (world voxels)
                         sbyte lo, hi;
                         if (topSurf) { lo = (sbyte)(int)Math.Round(-t * 127f);  hi = (sbyte)(int)Math.Round((1f - t) * 127f);  }
                         else         { lo = (sbyte)(int)Math.Round(t * 127f);   hi = (sbyte)(int)Math.Round(-(1f - t) * 127f); }
@@ -606,11 +610,18 @@ namespace ProceduralTerrain
                     }
                     av = bv;
                 }
+                // (c) SINGLE-SURFACE → CLEAN HEIGHTFIELD: isoform's SDF is noise-modulated (non-unit gradient), so
+                // ToSDFByte(buf) off the crossing gives a distorted ramp → stepped mesh/normals on slopes. When the
+                // column has exactly one (terrain) crossing, rebuild the whole column as a true heightfield ramp off
+                // the surface — identical to what the overlay and the bake-crossings hydrate produce (smooth). Columns
+                // with overhangs/caves (xCount≠1) keep the raw 3D SDF so their features survive.
+                bool cleanHF = xCount == 1 && !float.IsNaN(surfVox);
                 // Compute the column and its deviating run [first..last] vs the floor-rule default.
                 int first = -1, last = -1;
                 for (int cy = 0; cy < bh; cy++)
                 {
-                    sbyte v = transHasOvr[cy] ? transBytes[cy] : ToSDFByte(buf[(cx * bh + cy) * bw + cz], s);
+                    sbyte v = cleanHF ? ToSDFByte(((extLo + cy) - surfVox) * s, s)
+                                      : (transHasOvr[cy] ? transBytes[cy] : ToSDFByte(buf[(cx * bh + cy) * bw + cz], s));
                     colV[cy] = v;
                     int wy = extLo + cy;
                     bool isDefault = (wy < floorY) ? (v == -127) : (v == 127);   // solid below floorY, air above

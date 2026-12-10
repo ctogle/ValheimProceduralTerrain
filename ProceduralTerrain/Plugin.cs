@@ -950,6 +950,7 @@ namespace ProceduralTerrain
         static int   _bakeStep   = 8;
         internal static bool _bakeVanilla = false;  // false = skip unmodified (no active mode) zones from the bake file; they carve live via VanillaFill (~11ms) and don't inflate the bake. true = bake every zone.
         internal static bool _bakeCrossings = false; // true = store columns as sign-crossings (v6, ~14x smaller) instead of dense distance bands (v5). Surface is exact; off-surface distances are a hydrated ramp.
+        internal static bool _bakeCross32 = false;   // true = store crossing positions as float32 (v7) instead of ushort×256 (v6). Fixes the zone-level shelf from the 16-bit delta overflowing >256 voxels above extLo (tall calderas). ~2x the crossing bytes.
         internal static System.Collections.Generic.HashSet<Heightmap.Biome> _modifiedBiomes = new System.Collections.Generic.HashSet<Heightmap.Biome>();  // biomes with an active-mode profile; a zone touching none is pure vanilla (skip the blend)
         // Sparse per-zone bake (file v3). Per coarse column (col = xs*nsz + zs) we store only the
         // non-saturated band [colYLo .. colYLo+colYLen) plus the saturated fill below/above it. `step` is
@@ -986,7 +987,8 @@ namespace ProceduralTerrain
         static readonly Queue<(int, int)> _bakeCacheOrder = new();
         const int _bakeCacheCap = 256;
         static int _bakeFileStep = 8;
-        internal static bool _bakeFileV6 = false;   // loaded bake file uses the v6 crossings layout
+        internal static bool _bakeFileV6 = false;   // loaded bake file uses the crossings layout (v6 ushort OR v7 float)
+        internal static bool _bakeFileCross32 = false;   // loaded crossings bake stores float32 positions (v7) not ushort×256 (v6)
         static bool _bakeLoadAttempted = false;
 
         internal static float LocProtectR = 10f; // minimum protection radius when exteriorRadius is unavailable ([Location] locMinRadius)
@@ -2603,6 +2605,7 @@ namespace ProceduralTerrain
         internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
         static int _pollFrame;
+        static int _reserveFrame;   // throttles the rolling-bake re-serve drain
         static long _perfLastTs;
         static float _mistSweepT;
         static bool _mistWasHidden;
@@ -2664,6 +2667,9 @@ namespace ProceduralTerrain
             // Rolling bake: arm once a world/bake context is ready, then follow the player. Idempotent arm.
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
+            // Re-serve freshly-baked loaded zones (live-coarse → full-res). Throttled hard: FindObjectsOfTypeAll is
+            // expensive, so only every ~20 frames, and only when NOT mid-carve-stall (don't pile re-skins onto a backlog).
+            if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(2);
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)
 

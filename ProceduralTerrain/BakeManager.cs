@@ -177,9 +177,10 @@ namespace ProceduralTerrain
                     var pr = new BinaryReader(fs, System.Text.Encoding.UTF8, leaveOpen: true);
                     if (pr.ReadUInt32() != 0x564F5846u) { Log.LogWarning("[ProceduralTerrain] bake: invalid magic."); fs.Dispose(); return; }
                     ushort pver = pr.ReadUInt16();
-                    if (pver == 5 || pver == 6)
+                    if (pver == 5 || pver == 6 || pver == 7)
                     {
-                        Plugin._bakeFileV6 = (pver == 6);
+                        Plugin._bakeFileV6 = (pver == 6 || pver == 7);   // crossings layout
+                        Plugin._bakeFileCross32 = (pver == 7);           // float32 crossing positions
                         if (pr.ReadUInt64() != (ulong)(uint)seed || pr.ReadUInt32() != cfgHash)
                             { Log.LogWarning("[ProceduralTerrain] bake: seed/cfg mismatch."); fs.Dispose(); return; }
                         int cnt = (int)pr.ReadUInt32();
@@ -252,7 +253,7 @@ namespace ProceduralTerrain
                     nCross[c] = nb;
                     int nc = nb & 0x7F;
                     for (int j = 0; j < nc; j++)
-                        crossList.Add(br.ReadUInt16() / 256f);
+                        crossList.Add(Plugin._bakeFileCross32 ? br.ReadSingle() : br.ReadUInt16() / 256f);
                 }
                 return new BakeZone {
                     extLo = extLo, bh = bh, bw = ebw, step = step, nsx = nsx, nsy = nsy, nsz = nsz, cOrigin = cOrigin,
@@ -298,7 +299,10 @@ namespace ProceduralTerrain
                     bw2.Write(nb);
                     int nc = nb & 0x7F;
                     for (int j = 0; j < nc; j++)
-                        bw2.Write((ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(z.colCross[ci++] * 256f))));
+                    {
+                        if (Plugin._bakeCross32) bw2.Write(z.colCross[ci++]);                                               // v7: float32, no overflow
+                        else bw2.Write((ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(z.colCross[ci++] * 256f))));     // v6: ushort×256
+                    }
                 }
                 return;
             }
@@ -851,10 +855,14 @@ namespace ProceduralTerrain
                         live.Add(pos); ncTrue++;
                         if (ncTrue <= 127)                                   // 127-count cap (high bits = sign)
                         {
-                            int q = (int)Math.Round(pos * 256f);             // ushort×256 fixed-point store+read
-                            if (q < 0) q = 0;
-                            if (q > 65535) { q = 65535; sat = true; }
-                            stored.Add(q / 256f);
+                            if (Plugin._bakeCross32) stored.Add(pos);        // v7: float32, exact (no quant/overflow)
+                            else
+                            {
+                                int q = (int)Math.Round(pos * 256f);         // v6: ushort×256 fixed-point store+read
+                                if (q < 0) q = 0;
+                                if (q > 65535) { q = 65535; sat = true; }
+                                stored.Add(q / 256f);
+                            }
                         }
                     }
                 }
@@ -955,7 +963,8 @@ namespace ProceduralTerrain
                     _rollIndex = new List<(int, int, long, int)>(_bakeIndex?.Count ?? 0);
                     if (_bakeIndex != null) foreach (var kv in _bakeIndex) _rollIndex.Add((kv.Key.Item1, kv.Key.Item2, kv.Value.off, kv.Value.len));
                     _bakeCrossings = _bakeFileV6;   // append in the file's existing format
-                    Plugin.Log.LogInfo($"[PT-rolling] opened existing bake ({_rollIndex.Count} zones, v{(_bakeFileV6 ? 6 : 5)}) for append → {path}");
+                    _bakeCross32   = Plugin._bakeFileCross32;
+                    Plugin.Log.LogInfo($"[PT-rolling] opened existing bake ({_rollIndex.Count} zones, v{(_bakeFileCross32 ? 7 : _bakeFileV6 ? 6 : 5)}) for append → {path}");
                 }
                 else
                 {
@@ -963,7 +972,7 @@ namespace ProceduralTerrain
                     _bakeStream = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.Read, 1 << 20);
                     var bw = new BinaryWriter(_bakeStream, System.Text.Encoding.UTF8, true);
                     bw.Write(0x564F5846u);
-                    bw.Write((ushort)(_bakeCrossings ? 6 : 5));
+                    bw.Write((ushort)(_bakeCross32 ? 7 : (_bakeCrossings ? 6 : 5)));
                     bw.Write((ulong)(uint)seed);
                     bw.Write(cfg);
                     bw.Write((uint)0);           // zone count (patched each flush)
@@ -974,9 +983,10 @@ namespace ProceduralTerrain
                     _bakeIndex = new Dictionary<(int, int), (long off, int len)>();
                     _bakeFileStep = _bakeStep;
                     Plugin._bakeFileV6 = _bakeCrossings;
+                    Plugin._bakeFileCross32 = _bakeCross32;
                     _bakeLoadAttempted = true;   // we now OWN the (RW) handle — stop the serve loader from reopening it read-only and clobbering our writes
                     RollingWriteIndexFooterLocked();   // make the empty file valid/loadable
-                    Plugin.Log.LogInfo($"[PT-rolling] created new bake (v{(_bakeCrossings ? 6 : 5)}) → {path}");
+                    Plugin.Log.LogInfo($"[PT-rolling] created new bake (v{(_bakeCross32 ? 7 : _bakeCrossings ? 6 : 5)}) → {path}");
                 }
             }
             return true;
@@ -1246,7 +1256,7 @@ namespace ProceduralTerrain
             using (var bw2 = new BinaryWriter(fs))
             {
                 bw2.Write(0x564F5846u);          // magic
-                bw2.Write((ushort)(Plugin._bakeCrossings ? 6 : 5));  // v5 = dense distance band; v6 = sign-crossings (per-column)
+                bw2.Write((ushort)(Plugin._bakeCross32 ? 7 : (Plugin._bakeCrossings ? 6 : 5)));  // v5=dense; v6=crossings ushort×256; v7=crossings float32
                 bw2.Write((ulong)(uint)seed);
                 bw2.Write(cfgHash);
                 long countPos = fs.Position;
@@ -1369,6 +1379,7 @@ namespace ProceduralTerrain
             _bakeStream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             _bakeFileStep = _bakeStep;
             Plugin._bakeFileV6 = _bakeCrossings;   // just-written format — reads must match (loader sets this; the post-bake rewire bypasses it)
+            Plugin._bakeFileCross32 = _bakeCross32;
             _bakeZoneCache.Clear(); _bakeCacheOrder.Clear();   // drop any zones decoded against the old file/format
             _bakePending.Clear();
             long bakeSecs = bakeSw.ElapsedMilliseconds / 1000;
@@ -1450,6 +1461,44 @@ namespace ProceduralTerrain
                     Log.LogDebug($"[ProceduralTerrain] Hot-reload: re-skinned zone {key}.");
                 }
                 catch (Exception e) { var inner = e.InnerException ?? e; Log.LogWarning($"[ProceduralTerrain] Hot-reload zone {key}: {inner.GetType().Name}: {inner.Message}\n{inner.StackTrace}"); }
+            }
+        }
+
+        // ── Rolling-bake re-serve ─────────────────────────────────────────────────────────────────────────────
+        // When the rolling bake persists a zone, the already-LOADED copy is still the live COARSE carve (its
+        // _sdfCache entry + mesh). Nothing refreshed it, so the full-res bake only appeared on unload→reload (leave
+        // and come back). Fix: the flush enqueues persisted zones here (worker thread); Update drains it on the MAIN
+        // thread, dropping the stale cache and re-skinning the loaded zone so it re-hydrates from the fresh bake in place.
+        internal static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _reserveQueue = new();
+
+        internal static void DrainReserveQueue(int maxPerFrame)
+        {
+            if (_reserveQueue.IsEmpty) return;
+            if (_skinMethod == null || _unskinMethod == null || _hmapField == null || _zoneOriginX == null || _zoneOriginZ == null) return;
+            var voxelZoneType = FindType("Voxheim.Unity.VoxelZone", "Voxheim");
+            if (voxelZoneType == null) return;
+            var zones = UnityEngine.Resources.FindObjectsOfTypeAll(voxelZoneType);
+            var map = new Dictionary<(int, int), object>(zones.Length);
+            foreach (var zo in zones)
+            {
+                if (zo is not UnityEngine.Object uo || !uo) continue;
+                map[((int)_zoneOriginX.GetValue(zo)!, (int)_zoneOriginZ.GetValue(zo)!)] = zo;
+            }
+            int done = 0;
+            while (done < maxPerFrame && _reserveQueue.TryDequeue(out var k))
+            {
+                if (!map.TryGetValue(k, out var zoneObj)) continue;   // not currently loaded → serves from the bake on next load anyway
+                var hmap = _hmapField.GetValue(zoneObj);
+                if (hmap == null) continue;
+                _sdfCache.TryRemove($"{k.Item1},{k.Item2}", out _);   // drop the stale live-coarse carve → re-hydrate from the fresh full-res bake
+                lock (_surfHCache) _surfHCache.Remove(k);
+                try
+                {
+                    _unskinMethod.Invoke(zoneObj, null);
+                    _skinMethod.Invoke(null, new[] { hmap });
+                    done++;
+                }
+                catch (Exception e) { Log.LogWarning($"[PT-rolling] re-serve ({k.Item1},{k.Item2}): {(e.InnerException ?? e).Message}"); }
             }
         }
 

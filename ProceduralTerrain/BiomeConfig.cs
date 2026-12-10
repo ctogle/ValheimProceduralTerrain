@@ -552,7 +552,11 @@ namespace ProceduralTerrain
                         if (k == "bakevanilla")
                             _bakeVanilla = !(v == "0" || v == "false");
                         if (k == "bakeformat")
-                            _bakeCrossings = v.Trim().Equals("crossings", StringComparison.OrdinalIgnoreCase);
+                        {
+                            string bf = v.Trim();
+                            _bakeCross32   = bf.Equals("crossings32", StringComparison.OrdinalIgnoreCase);
+                            _bakeCrossings = _bakeCross32 || bf.Equals("crossings", StringComparison.OrdinalIgnoreCase);
+                        }
                         if (k == "noise_count" && int.TryParse(v, out int nc))
                         {
                             nc = Mathf.Clamp(nc, 10, 256);
