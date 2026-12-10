@@ -103,7 +103,11 @@ namespace ProceduralTerrain
         // (its per-candidate GetBiome gate) was the invade hot-path — running per terrain sample, worldwide. Cache the
         // result per coarse cell (single-entry, thread-static) → consecutive samples in a zone hit instead of re-scanning.
         const int CoarseShift = 6;   // 64 m cells (fewer site-cache misses; calderas are km-scale so lossless)
-        sealed class SiteCache { public int cx = int.MinValue, cz; public readonly List<(Vector2 pos, float rad)> sites = new(); }
+        // MULTI-CELL cache: HeightmapBuilder scans a zone row-major, re-entering the same coarse cells every row.
+        // A single-entry cache (last cell only) missed on every cell boundary → a SitesNear lattice scan per miss →
+        // thousands of scans + log spam + a main-thread stall on teleport. Keep a bounded dict of cells so revisits hit.
+        sealed class SiteCache { public readonly Dictionary<long, List<(Vector2 pos, float rad)>> cells = new(); }
+        const int SiteCacheCap = 1024;   // bounded; the loaded area around a teleport is a few hundred 64 m cells
         // PER-MODE cache (keyed by PipelineIndex) — the two caldera instances (AshLands + ocean) must NOT share, or
         // whichever runs second reuses the other's cell list and its own calderas vanish. Thread-static → per worker.
         [System.ThreadStatic] static Dictionary<int, SiteCache>? _siteCaches;
@@ -118,20 +122,19 @@ namespace ProceduralTerrain
             int ccx = Mathf.FloorToInt(wx) >> CoarseShift, ccz = Mathf.FloorToInt(wz) >> CoarseShift;
             var caches = _siteCaches ??= new Dictionary<int, SiteCache>();
             if (!caches.TryGetValue(PipelineIndex, out var sc)) { sc = new SiteCache(); caches[PipelineIndex] = sc; }
-            var sites = sc.sites;
-            if (sc.cx == ccx && sc.cz == ccz) { _sitesHit++; }   // same coarse cell, same mode → reuse cached sites
-            else
+            long ckey = ((long)ccx << 32) ^ (uint)ccz;
+            if (!sc.cells.TryGetValue(ckey, out var sites))   // miss: scan the lattice once for this cell, then cache it
             {
                 _sitesMiss++;
-                if (_sitesMiss % 20000 == 0)
-                    Plugin.Log.LogWarning($"[PT-perf] site-cache hit={_sitesHit} miss={_sitesMiss} ({100.0 * _sitesHit / System.Math.Max(1, _sitesHit + _sitesMiss):F1}% cached) | erosion builds={_erosionBuilds} total={_erosionMs}ms");
-                sites.Clear();
+                if (sc.cells.Count >= SiteCacheCap) sc.cells.Clear();   // bounded (rare); teleport active area fits
+                sites = new List<(Vector2 pos, float rad)>();
                 float cellCx = (ccx << CoarseShift) + (1 << (CoarseShift - 1)), cellCz = (ccz << CoarseShift) + (1 << (CoarseShift - 1));
                 float scanR = radMax * outerReach + warpAmp + (1 << CoarseShift);   // +cell so cell-edge points are covered
                 CalderaPathSource.SitesNear(new Vector2(cellCx, cellCz), scanR, spacing, radMin, radMax, wg, EnabledBiomeMask(),
                                             sites, null, containMargin, outerReach, warpAmp);
-                sc.cx = ccx; sc.cz = ccz;
+                sc.cells[ckey] = sites;
             }
+            else _sitesHit++;
             if (sites.Count == 0) return baseH;
             float bestD2 = float.MaxValue, bestR = 0f; Vector2 bestC = default;
             for (int i = 0; i < sites.Count; i++)
