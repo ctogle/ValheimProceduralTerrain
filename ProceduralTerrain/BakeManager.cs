@@ -932,6 +932,21 @@ namespace ProceduralTerrain
                     cb.AppendLine($"{cy},{wyv:F1},{sdf:F3},{(wyv - cch):F3}");
                 }
                 System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, $"bakecol_{ox}_{oz}.csv"), cb.ToString());
+                // FULL X-Y SLICE of buf at the centre Z row → render the wall cross-section offline: is the SURFACE
+                // (zero-crossing) stepped across X, or smooth-with-a-stepped-field? One line per cy: worldY then buf per X.
+                var sl = new System.Text.StringBuilder();
+                sl.AppendLine($"# zone {ox},{oz} XY slice @centreZ nsx={nsx} bh={bh} extLo={extLo} s={s}");
+                for (int cy = 0; cy < bh; cy++)
+                {
+                    var row = new System.Text.StringBuilder(((extLo + cy) * s).ToString("F0"));
+                    for (int xs2 = 0; xs2 < nsx; xs2++)
+                    {
+                        int cxB = dropSkirt ? (gOrig + xs2) : Math.Min((cOrigin + xs2) * step, bw - 1);
+                        row.Append(',').Append(buf[(cxB * bh + cy) * bw + cczB].ToString("F2"));
+                    }
+                    sl.AppendLine(row.ToString());
+                }
+                System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, $"bakeslice_{ox}_{oz}.csv"), sl.ToString());
             }
             catch (Exception e) { Plugin.Log.LogWarning($"[PT-bakecheck] CSV write failed: {e.Message}"); }
         }
@@ -1461,44 +1476,6 @@ namespace ProceduralTerrain
                     Log.LogDebug($"[ProceduralTerrain] Hot-reload: re-skinned zone {key}.");
                 }
                 catch (Exception e) { var inner = e.InnerException ?? e; Log.LogWarning($"[ProceduralTerrain] Hot-reload zone {key}: {inner.GetType().Name}: {inner.Message}\n{inner.StackTrace}"); }
-            }
-        }
-
-        // ── Rolling-bake re-serve ─────────────────────────────────────────────────────────────────────────────
-        // When the rolling bake persists a zone, the already-LOADED copy is still the live COARSE carve (its
-        // _sdfCache entry + mesh). Nothing refreshed it, so the full-res bake only appeared on unload→reload (leave
-        // and come back). Fix: the flush enqueues persisted zones here (worker thread); Update drains it on the MAIN
-        // thread, dropping the stale cache and re-skinning the loaded zone so it re-hydrates from the fresh bake in place.
-        internal static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _reserveQueue = new();
-
-        internal static void DrainReserveQueue(int maxPerFrame)
-        {
-            if (_reserveQueue.IsEmpty) return;
-            if (_skinMethod == null || _unskinMethod == null || _hmapField == null || _zoneOriginX == null || _zoneOriginZ == null) return;
-            var voxelZoneType = FindType("Voxheim.Unity.VoxelZone", "Voxheim");
-            if (voxelZoneType == null) return;
-            var zones = UnityEngine.Resources.FindObjectsOfTypeAll(voxelZoneType);
-            var map = new Dictionary<(int, int), object>(zones.Length);
-            foreach (var zo in zones)
-            {
-                if (zo is not UnityEngine.Object uo || !uo) continue;
-                map[((int)_zoneOriginX.GetValue(zo)!, (int)_zoneOriginZ.GetValue(zo)!)] = zo;
-            }
-            int done = 0;
-            while (done < maxPerFrame && _reserveQueue.TryDequeue(out var k))
-            {
-                if (!map.TryGetValue(k, out var zoneObj)) continue;   // not currently loaded → serves from the bake on next load anyway
-                var hmap = _hmapField.GetValue(zoneObj);
-                if (hmap == null) continue;
-                _sdfCache.TryRemove($"{k.Item1},{k.Item2}", out _);   // drop the stale live-coarse carve → re-hydrate from the fresh full-res bake
-                lock (_surfHCache) _surfHCache.Remove(k);
-                try
-                {
-                    _unskinMethod.Invoke(zoneObj, null);
-                    _skinMethod.Invoke(null, new[] { hmap });
-                    done++;
-                }
-                catch (Exception e) { Log.LogWarning($"[PT-rolling] re-serve ({k.Item1},{k.Item2}): {(e.InnerException ?? e).Message}"); }
             }
         }
 

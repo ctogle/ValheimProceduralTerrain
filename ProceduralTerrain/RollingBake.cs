@@ -310,8 +310,6 @@ namespace ProceduralTerrain
             if (n > 0)
             {
                 long total = Interlocked.Add(ref _flushedTotal, n);
-                // Refresh any currently-loaded copies of these zones (live-coarse → full-res bake, in place).
-                foreach (var b in batch) Plugin._reserveQueue.Enqueue((b.ox, b.oz));
                 Plugin.Log.LogInfo($"[PT-rolling] flushed {n} zones (carved={Interlocked.Read(ref _carved)}, persisted this session={total}).");
             }
         }

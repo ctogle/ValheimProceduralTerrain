@@ -868,14 +868,19 @@ namespace ProceduralTerrain
             return biomeSlot;
         }
 
+        static readonly System.Text.StringBuilder _probeBuf = new();
         static void ProbeLog(string msg)
         {
             Log.LogInfo(msg);
             Console.instance?.Print(msg);
+            _probeBuf.AppendLine(msg);
+            try { System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, "pt_probe.txt"), _probeBuf.ToString()); } catch { }
         }
 
         static void ProbeBlend(float worldX, float worldZ, float worldY, WorldGenerator wg, float s)
         {
+            _probeBuf.Clear();
+            ProbeLog($"=== pt_probe @ ({worldX:F1}, {worldZ:F1}) ===");
             var profs     = _biomeProfiles;
             var biomeSlot = SetupPointBlend(worldX, worldZ, wg, s,
                 out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center);

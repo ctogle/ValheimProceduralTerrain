@@ -1349,6 +1349,61 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[ProceduralTerrain] probe exception: {e}"); }
             });
+            new Terminal.ConsoleCommand("pt_fielddump", "pt_fielddump [x z] — dump the ENGINE's live voxel sbyte column at world pos → pt_fielddump.txt (diff vs bake)", args =>
+            {
+                try
+                {
+                    float wx, wz;
+                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
+                        { wx = ax; wz = az; }
+                    else
+                    {
+                        var player = Player.m_localPlayer;
+                        if (player == null) { Log.LogWarning("[PT-fielddump] no player; pass x z args."); return; }
+                        wx = player.transform.position.x; wz = player.transform.position.z;
+                    }
+
+                    var vzType = AccessTools.TypeByName("Voxheim.Unity.VoxelZone");
+                    if (vzType == null) { Log.LogWarning("[PT-fielddump] VoxelZone type not found."); return; }
+                    var sScaleFI  = vzType.GetField("s_scale", BindingFlags.NonPublic | BindingFlags.Static);
+                    var zkMethod  = vzType.GetMethod("ZoneKeyOfColumn", BindingFlags.NonPublic | BindingFlags.Static);
+                    var zonesFI   = vzType.GetField("s_zones", BindingFlags.NonPublic | BindingFlags.Static);
+                    var fieldFI   = vzType.GetField("_field", BindingFlags.NonPublic | BindingFlags.Instance);
+                    var activeFI  = vzType.GetField("_isActive", BindingFlags.NonPublic | BindingFlags.Instance);
+                    if (sScaleFI == null || zkMethod == null || zonesFI == null || fieldFI == null)
+                    { Log.LogWarning("[PT-fielddump] reflection miss (s_scale/ZoneKeyOfColumn/s_zones/_field)."); return; }
+
+                    float scale = (float)sScaleFI.GetValue(null);
+                    if (scale <= 0f) scale = 1f;
+                    int vx = Mathf.RoundToInt(wx / scale), vz = Mathf.RoundToInt(wz / scale);
+
+                    object key = zkMethod.Invoke(null, new object[] { vx, vz });
+                    var zones = zonesFI.GetValue(null) as System.Collections.IDictionary;
+                    if (zones == null || !zones.Contains(key)) { Log.LogWarning($"[PT-fielddump] no active zone for voxel ({vx},{vz}) key={key}."); return; }
+                    object zone = zones[key];
+                    bool active = activeFI == null || (bool)activeFI.GetValue(zone);
+                    object field = fieldFI.GetValue(zone);
+                    if (field == null) { Log.LogWarning("[PT-fielddump] zone has no _field."); return; }
+
+                    var getM = field.GetType().GetMethod("Get");
+                    var int3Type = getM.GetParameters()[0].ParameterType;   // Voxheim.Core.Int3
+                    var int3Ctor = int3Type.GetConstructor(new[] { typeof(int), typeof(int), typeof(int) });
+
+                    var sb = new System.Text.StringBuilder();
+                    sb.AppendLine($"# pt_fielddump @ world({wx:F1},{wz:F1}) voxel({vx},{vz}) scale={scale} zoneKey={key} active={active}");
+                    sb.AppendLine("vy,worldY,sbyte");
+                    for (int vy = -80; vy <= 180; vy++)
+                    {
+                        object int3 = int3Ctor.Invoke(new object[] { vx, vy, vz });
+                        sbyte val = (sbyte)getM.Invoke(field, new[] { int3 });
+                        sb.AppendLine($"{vy},{vy * scale:F2},{val}");
+                    }
+                    System.IO.Directory.CreateDirectory(PTConfigDir);
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_fielddump.txt"), sb.ToString());
+                    Log.LogWarning($"[PT-fielddump] wrote pt_fielddump.txt — engine voxel column ({vx},{vz}), scale={scale}, zone active={active}.");
+                }
+                catch (Exception e) { Log.LogError($"[PT-fielddump] exception: {e}"); }
+            });
             new Terminal.ConsoleCommand("pt_noisemap", "pt_noisemap [radius] — write diagnostic PNG images to BepInEx/config folder", args =>
             {
                 try
@@ -2605,7 +2660,6 @@ namespace ProceduralTerrain
         internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
         static int _pollFrame;
-        static int _reserveFrame;   // throttles the rolling-bake re-serve drain
         static long _perfLastTs;
         static float _mistSweepT;
         static bool _mistWasHidden;
@@ -2667,9 +2721,6 @@ namespace ProceduralTerrain
             // Rolling bake: arm once a world/bake context is ready, then follow the player. Idempotent arm.
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
-            // Re-serve freshly-baked loaded zones (live-coarse → full-res). Throttled hard: FindObjectsOfTypeAll is
-            // expensive, so only every ~20 frames, and only when NOT mid-carve-stall (don't pile re-skins onto a backlog).
-            if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(2);
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)
 
