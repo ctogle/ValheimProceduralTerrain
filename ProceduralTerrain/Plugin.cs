@@ -1077,6 +1077,9 @@ namespace ProceduralTerrain
         [ThreadStatic] internal static float[]? _composeModeFloorY;
         [ThreadStatic] internal static float[]? _dbgSurfH;   // pt_bakecheck: per-column surface height the carve actually used (VanillaFill h / compose effectiveH), bw*bw, NaN=unset
         [ThreadStatic] internal static int _dbgCellXZ, _dbgCellY;   // pt_bakecheck: the CellVox XZ/Y the compose actually ran at
+        // pt_composedump: capture per-stage compose intermediates for ONE target column (voxel gx,gz). FillPhase1 appends.
+        internal static int _composeDumpVX = int.MinValue, _composeDumpVZ = int.MinValue;
+        [ThreadStatic] internal static System.Text.StringBuilder? _composeDumpSb;
         internal const float NoModeFloor = -1e9f;
         internal static void RecordModeFloor(int cell, float floorY)
         {
@@ -1403,6 +1406,198 @@ namespace ProceduralTerrain
                     Log.LogWarning($"[PT-fielddump] wrote pt_fielddump.txt — engine voxel column ({vx},{vz}), scale={scale}, zone active={active}.");
                 }
                 catch (Exception e) { Log.LogError($"[PT-fielddump] exception: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_isoprobe", "pt_isoprobe [x z] — eval the REAL isotropic_formation field at sub-voxel Y for one column → pt_isoprobe.txt (artifact-vs-geometry test)", args =>
+            {
+                try
+                {
+                    var wg = WorldGenerator.instance;
+                    if (wg == null || _noisePool == null) { Log.LogWarning("[PT-isoprobe] not ready."); return; }
+                    float s = _scale is { } sv && sv > 0f ? sv : 1f;
+                    float wx, wz;
+                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
+                        { wx = ax; wz = az; }
+                    else
+                    {
+                        var player = Player.m_localPlayer;
+                        if (player == null) { Log.LogWarning("[PT-isoprobe] no player; pass x z args."); return; }
+                        wx = player.transform.position.x; wz = player.transform.position.z;
+                    }
+
+                    var P = BlendedModeParams("isotropic_formation", wx, wz, wg, s);
+                    if (P == null || P.Length < 20) { Log.LogWarning("[PT-isoprobe] isotropic_formation not active here (or param mismatch)."); return; }
+
+                    // ── identical param unpack + field math as IsotropicFormation.BakeColumn ──
+                    float amp = P[0], freq = P[1], warpAmp = P[2], warpFreq = P[3], vscale = P[4];
+                    float threshold = P[5], twist = P[6], twistVary = P[7], twistFq = P[8];
+                    float ampVary = P[9], ampFreq = P[10], flare = P[11], yoffset = P[12];
+                    float smoothR = P[13], gradFade = P[14], yanchor = P[15];
+                    float seaAtten = P[16], seaFade = P[17], seaLevel = P[18], baseBuffer = P[19];
+
+                    var pool = _noisePool;
+                    float warpx = pool[3].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
+                    float warpz = pool[4].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
+                    float addh;
+                    if (yanchor != 0f) addh = yanchor;
+                    else if (smoothR > 0f)
+                    {
+                        float sum = 0f;
+                        for (int dx = -1; dx <= 1; dx++)
+                        for (int dz = -1; dz <= 1; dz++)
+                            sum += GroundHeight(wx + dx * smoothR + warpx, wz + dz * smoothR + warpz, wg);
+                        addh = sum / 9f;
+                    }
+                    else addh = GroundHeight(wx + warpx, wz + warpz, wg);
+                    addh -= yoffset;
+
+                    float lamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(wx * ampFreq, wz * ampFreq, 0f)), 0f);
+                    if (gradFade > 0f) { var (_, _, gmag) = ZoneGradCache.Sample(wg, wx, wz, 128f); lamp *= 1f - Mathf.Min(1f, gmag / gradFade); }   // 128f = IsotropicFormation.GradBlurRadius default
+                    if (seaFade > 0f) { float baseSurfaceH = addh + yoffset; lamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((baseSurfaceH - seaLevel) / seaFade); }
+                    float ts = 1f + twistVary * pool[6].GetNoise(wx * twistFq, wz * twistFq, 0f);
+
+                    float Eval(float wy)
+                    {
+                        float rely = wy - addh;
+                        float sy = rely * vscale;
+                        float ang = wy * twist * ts;
+                        float c = Mathf.Cos(ang), ss = Mathf.Sin(ang);
+                        float n = pool[7].GetNoise((wx * c - wz * ss) * freq, sy * freq, (wx * ss + wz * c) * freq);
+                        float ft = Mathf.Clamp01(rely / Mathf.Max(lamp, 0.001f));
+                        float efft = threshold - flare * (4f * ft * (1f - ft));
+                        float v = rely - (n - efft) * lamp;
+                        if (baseBuffer > 0f && rely < 0f && rely > -baseBuffer) v = Mathf.Min(v, rely);
+                        return v;
+                    }
+
+                    var sb = new System.Text.StringBuilder();
+                    sb.AppendLine($"# pt_isoprobe @ world({wx:F1},{wz:F1}) addh={addh:F3} lamp={lamp:F3} amp={amp:F2} vscale={vscale:F2} freq={freq:G4} warpamp={warpAmp:F0} flare={flare:F2} twist={twist:G3} (isInt=1 rows should match bakeslice)");
+                    sb.AppendLine("wy,v,isInt");
+                    float yLo = addh - 12f, yHi = addh + 22f, step = 0.05f * s;
+                    for (float wy = yLo; wy <= yHi; wy += step)
+                    {
+                        bool isInt = Math.Abs(wy / s - Math.Round(wy / s)) < 1e-3;
+                        sb.AppendLine($"{wy:F3},{Eval(wy):F4},{(isInt ? 1 : 0)}");
+                    }
+                    System.IO.Directory.CreateDirectory(PTConfigDir);
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_isoprobe.txt"), sb.ToString());
+
+                    // ── ROW SCAN + GRADIENT-NORMALIZATION PROTOTYPE ─────────────────────────────────────────────
+                    // Field(wx,wz,wy): the full isoform field at ANY point (recomputes warp/addh/lamp/ts per call), so
+                    // we can take a real 3D gradient by finite differences. Per column we compare three top crossings:
+                    //   topCont  = continuous (0.05-voxel) scan                     — the true smooth surface
+                    //   topInt   = 1-voxel linear-interp crossing of v              — today's STEPPED result
+                    //   topNorm  = 1-voxel linear-interp crossing of v/|∇v|         — the gradient-normalization FIX
+                    // If topNorm tracks topCont (smooth) while topInt steps → normalizing isoform toward |∇|=1 fixes it.
+                    float Field(float fwx, float fwz, float fwy)
+                    {
+                        float fwarpx = pool[3].GetNoise(fwx * warpFreq, fwz * warpFreq, 0f) * warpAmp;
+                        float fwarpz = pool[4].GetNoise(fwx * warpFreq, fwz * warpFreq, 0f) * warpAmp;
+                        float faddh;
+                        if (yanchor != 0f) faddh = yanchor;
+                        else if (smoothR > 0f)
+                        {
+                            float sm = 0f;
+                            for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
+                                sm += GroundHeight(fwx + dx * smoothR + fwarpx, fwz + dz * smoothR + fwarpz, wg);
+                            faddh = sm / 9f;
+                        }
+                        else faddh = GroundHeight(fwx + fwarpx, fwz + fwarpz, wg);
+                        faddh -= yoffset;
+                        float flamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(fwx * ampFreq, fwz * ampFreq, 0f)), 0f);
+                        if (gradFade > 0f) { var (_, _, gm) = ZoneGradCache.Sample(wg, fwx, fwz, 128f); flamp *= 1f - Mathf.Min(1f, gm / gradFade); }
+                        if (seaFade > 0f) flamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((faddh + yoffset - seaLevel) / seaFade);
+                        float fts = 1f + twistVary * pool[6].GetNoise(fwx * twistFq, fwz * twistFq, 0f);
+                        float rely = fwy - faddh, sy = rely * vscale, ang = fwy * twist * fts;
+                        float cc = Mathf.Cos(ang), sss = Mathf.Sin(ang);
+                        float nn = pool[7].GetNoise((fwx * cc - fwz * sss) * freq, sy * freq, (fwx * sss + fwz * cc) * freq);
+                        float ft2 = Mathf.Clamp01(rely / Mathf.Max(flamp, 0.001f));
+                        float ef = threshold - flare * (4f * ft2 * (1f - ft2));
+                        float vv = rely - (nn - ef) * flamp;
+                        if (baseBuffer > 0f && rely < 0f && rely > -baseBuffer) vv = Mathf.Min(vv, rely);
+                        return vv;
+                    }
+                    // v / |∇v| (central differences, hd=0.5 voxel) — locally unit-slope, same zero set.
+                    const float HD = 0.5f;
+                    float FieldNorm(float nwx, float nwz, float nwy)
+                    {
+                        float v0 = Field(nwx, nwz, nwy);
+                        float gx = (Field(nwx + HD, nwz, nwy) - Field(nwx - HD, nwz, nwy)) / (2f * HD);
+                        float gy = (Field(nwx, nwz, nwy + HD) - Field(nwx, nwz, nwy - HD)) / (2f * HD);
+                        float gz = (Field(nwx, nwz + HD, nwy) - Field(nwx, nwz - HD, nwy)) / (2f * HD);
+                        float gmag = Mathf.Sqrt(gx * gx + gy * gy + gz * gz);
+                        return v0 / Mathf.Max(gmag, 1e-4f);
+                    }
+                    float TopCross(System.Func<float, float> fld, float cwx, float cwz, float caddh, float stepY)
+                    {
+                        float cyLo = caddh - 14f, cyHi = caddh + 24f;
+                        float startY = (stepY >= 1f) ? (float)Math.Round(cyHi) : cyHi;
+                        float pw = startY, pv = fld(startY);
+                        for (float wy = startY - stepY; wy >= cyLo; wy -= stepY)
+                        {
+                            float vv = fld(wy);
+                            if ((vv < 0f) != (pv < 0f)) { float t = pv / (pv - vv); return pw + t * (wy - pw); }
+                            pw = wy; pv = vv;
+                        }
+                        return float.NaN;
+                    }
+                    var rsb = new System.Text.StringBuilder();
+                    rsb.AppendLine($"# pt_isoprobe_row @ world({wx:F1},{wz:F1}) +X, 64 cols | topCont=continuous topInt=1voxel-raw topNorm=1voxel-of-(v/|grad v|)");
+                    rsb.AppendLine("col,wx,topCont,topInt,topNorm,dInt,dNorm");
+                    for (int col = 0; col < 64; col++)
+                    {
+                        float cwx = wx + col * s;
+                        // caddh only for the Y scan window; Field recomputes its own addh internally
+                        float cwarpx = pool[3].GetNoise(cwx * warpFreq, wz * warpFreq, 0f) * warpAmp;
+                        float cwarpz = pool[4].GetNoise(cwx * warpFreq, wz * warpFreq, 0f) * warpAmp;
+                        float caddh = (yanchor != 0f) ? yanchor : GroundHeight(cwx + cwarpx, wz + cwarpz, wg);
+                        caddh -= yoffset;
+                        float topCont = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, 0.05f * s);
+                        float topInt  = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, s);
+                        float topNorm = TopCross(wy => FieldNorm(cwx, wz, wy), cwx, wz, caddh, s);
+                        string dI = (float.IsNaN(topCont) || float.IsNaN(topInt))  ? "" : (topInt  - topCont).ToString("F3");
+                        string dN = (float.IsNaN(topCont) || float.IsNaN(topNorm)) ? "" : (topNorm - topCont).ToString("F3");
+                        rsb.AppendLine($"{col},{cwx:F1},{(float.IsNaN(topCont)?"":topCont.ToString("F3"))},{(float.IsNaN(topInt)?"":topInt.ToString("F3"))},{(float.IsNaN(topNorm)?"":topNorm.ToString("F3"))},{dI},{dN}");
+                    }
+                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_isoprobe_row.txt"), rsb.ToString());
+                    Log.LogWarning($"[PT-isoprobe] wrote pt_isoprobe.txt + pt_isoprobe_row.txt (topCont/topInt/topNorm) — addh={addh:F2}, lamp={lamp:F2}.");
+                }
+                catch (Exception e) { Log.LogError($"[PT-isoprobe] exception: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_composedump", "pt_composedump [x z] — carve the zone full-res and dump per-stage compose intermediates for that column → pt_composedump.txt", args =>
+            {
+                try
+                {
+                    var wg = WorldGenerator.instance;
+                    if (wg == null) { Log.LogWarning("[PT-composedump] WorldGenerator not ready."); return; }
+                    float s = _scale is { } sv && sv > 0f ? sv : 1f;
+                    float wx, wz;
+                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
+                        { wx = ax; wz = az; }
+                    else
+                    {
+                        var player = Player.m_localPlayer;
+                        if (player == null) { Log.LogWarning("[PT-composedump] no player; pass x z args."); return; }
+                        wx = player.transform.position.x; wz = player.transform.position.z;
+                    }
+                    int vx = Mathf.RoundToInt(wx / s), vz = Mathf.RoundToInt(wz / s);
+                    var (ox, oz) = ZoneOriginFromWorld(wx, wz, s);
+
+                    _composeDumpVX = vx; _composeDumpVZ = vz;
+                    _composeDumpSb = new System.Text.StringBuilder();
+                    _composeDumpSb.AppendLine($"# pt_composedump @ world({wx:F1},{wz:F1}) voxel({vx},{vz}) zone({ox},{oz}) s={s}");
+                    try
+                    {
+                        RollingCarveBlock(ox, oz, out _, out _);   // full-res (bakeCoarse) carve on this thread → FillPhase1 dumps the target column
+                    }
+                    finally
+                    {
+                        var sb = _composeDumpSb; _composeDumpSb = null; _composeDumpVX = int.MinValue; _composeDumpVZ = int.MinValue;
+                        System.IO.Directory.CreateDirectory(PTConfigDir);
+                        System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_composedump.txt"), sb?.ToString() ?? "");
+                        Log.LogWarning($"[PT-composedump] wrote pt_composedump.txt — voxel({vx},{vz}) zone({ox},{oz}), {((sb?.Length ?? 0) > 80 ? "captured" : "EMPTY — column not in carved zone?")}.");
+                    }
+                }
+                catch (Exception e) { Log.LogError($"[PT-composedump] exception: {e}"); }
             });
             new Terminal.ConsoleCommand("pt_noisemap", "pt_noisemap [radius] — write diagnostic PNG images to BepInEx/config folder", args =>
             {

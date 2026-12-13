@@ -81,7 +81,8 @@ namespace ProceduralTerrain
             // FillPhase1). Serve straight from the bake using its OWN baked extent, before any of that runs.
             // This is what makes a baked world cheap per zone (previously BakeBlendedProfiles ~60ms/zone ran
             // even for baked zones because it sat above the old early-return).
-            if ((!_parallelBakeActive || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
+            if (Plugin._composeDumpSb == null   // pt_composedump: force a fresh FillPhase1 carve instead of serving the bake
+                && (!_parallelBakeActive || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
                 && TryGetBakeZone(ox, oz, out var bakedE) && bakedE.bw == bwEarly)
             {
                 long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2621,9 +2622,13 @@ namespace ProceduralTerrain
                                 // "min" = union (add solid). The mode's aux is SOLID-ONLY (negative below its surface,
                                 // 0 above). Plain min(r, aux) clamps the AIR side (positive r above the surface) down to
                                 // 0 wherever aux==0 → the zero-crossing snaps to the first 0-voxel = integer Y = terracing.
-                                // Guard: only deepen toward solid where the mode actually has solid (aux<0); leave air as
-                                // the running field's true positive distance. (A union can never legitimately raise air.)
-                                default:          if (sdf < r && sdf < 0f) r = sdf; break; // "min"
+                                // SDF union: take the NEARER surface's distance. Below a raising mode's surface (aux<0) that's
+                                // its solid; ABOVE it (0<aux<r) that's the mode's own small air distance — take it too, else r
+                                // snaps back to baseSDF (large, the raised surface sits well above vanilla) → a C0 jump at the
+                                // surface → the crossing pins to integer-Y → surface terracing. Sentinel-safe: never take the
+                                // exact 0 (amplitude-gated / solid-only "no air distance" columns), which would clamp the whole
+                                // air column to 0 → the ocean-flat terracing (220420c). amp==0 cells are skipped above (~2595).
+                                default:          if (sdf < r && sdf != 0f) r = sdf; break; // "min" (SDF union, sentinel-safe)
                             }
                         }
                     }
@@ -3405,11 +3410,14 @@ namespace ProceduralTerrain
                 // ABSOLUTE floorLevel (e.g. sea level), so carving can't go below floorLevel. floorFade softens
                 // the band above it. Per-voxel (the fade below), so it clamps only the bottom — not the whole column.
                 float floorY = Mathf.Max(effectiveH - profFlD, profFlLvl);
+                bool dumpCol = Plugin._composeDumpSb != null && gx == Plugin._composeDumpVX && gz == Plugin._composeDumpVZ;
+                if (dumpCol) Plugin._composeDumpSb!.AppendLine($"# col gx={gx} gz={gz} effectiveH={effectiveH:F3} floorY={floorY:F2} profFlFade={profFlFade:F2}\nworldY,baseSDF,pathB,surfCorr,modeFloor,buf");
                 for (int cy = 0; cy < bh; cy++)
                 {
                     float worldY  = (extLo + cy) * s;
                     float baseSDF = worldY - effectiveH;
                     float combined;
+                    float dPathB = 0f, dSurf = 0f, dFloor = 0f;
                     if (compose)
                     {
                         // Path B: trilinearly upsample the iso-coarse running field ([cell*ch + cyc],
@@ -3424,6 +3432,7 @@ namespace ProceduralTerrain
                         // Smoothstep the Y blend like XZ (bfx/bfz) → C1-continuous across coarse-Y levels, killing the
                         // slope-discontinuity creases that read as horizontal terraces on steep surfaces at coarseY>1.
                         combined = lo + (hi - lo) * Mathf.SmoothStep(0f, 1f, fyc);
+                        dPathB = combined;
                         // FULL-RES SURFACE: the coarse running field rebuilt the base surface from per-CELL heights
                         // (_composeHCell), bilinearly upsampled → XZ facets/terraces on smooth surfaces (calderas).
                         // Shift the whole column so its base surface lands at the EXACT per-column composed height
@@ -3432,11 +3441,13 @@ namespace ProceduralTerrain
                         // even when 3D modes share the zone (so heightmap features stay smooth under blobs/tunnels).
                         if (Plugin._surfaceFullRes)
                             combined += BL(_composeHCell!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz) - effectiveH;
+                        dSurf = combined;
                         // PER-MODE floor, applied PER COLUMN: bilinear the per-cell floor Y and intersect the carve with
                         // the half-space above it. Smooth (no coarse-cell terraces) because the floor height is BL'd per
                         // column, matching how the surface is evaluated. Inactive cells carry NoModeFloor → no clamp.
                         float mfY = BL(_composeModeFloorY!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz);
                         if (mfY > -1e8f) combined = Math.Min(combined, worldY - mfY);
+                        dFloor = combined;
                     }
                     else
                     {
@@ -3452,7 +3463,9 @@ namespace ProceduralTerrain
                     float locFacV  = Plugin._locDomeHeight > 0f                                   // per-voxel location dome (else full-column locFac)
                                    ? 1f - locSuppress * DomeBandFactor(worldY, locDomeTop, Plugin._locBandFade)
                                    : locFac;
-                    buf[(cx * bh + cy) * bw + cz] = baseSDF + (combined - baseSDF) * locFacV * riverFac * _fade;
+                    float bufVal = baseSDF + (combined - baseSDF) * locFacV * riverFac * _fade;
+                    buf[(cx * bh + cy) * bw + cz] = bufVal;
+                    if (dumpCol) Plugin._composeDumpSb!.AppendLine($"{worldY:F0},{baseSDF:F3},{dPathB:F3},{dSurf:F3},{dFloor:F3},{bufVal:F3}");
                 }
             }
         }

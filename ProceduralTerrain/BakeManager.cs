@@ -935,7 +935,7 @@ namespace ProceduralTerrain
                 // FULL X-Y SLICE of buf at the centre Z row → render the wall cross-section offline: is the SURFACE
                 // (zero-crossing) stepped across X, or smooth-with-a-stepped-field? One line per cy: worldY then buf per X.
                 var sl = new System.Text.StringBuilder();
-                sl.AppendLine($"# zone {ox},{oz} XY slice @centreZ nsx={nsx} bh={bh} extLo={extLo} s={s}");
+                sl.AppendLine($"# zone {ox},{oz} XY slice @centreZ nsx={nsx} bh={bh} extLo={extLo} s={s} cellXZ={Plugin._dbgCellXZ} cellY={Plugin._dbgCellY} composeMode={Plugin._composeMode}");
                 for (int cy = 0; cy < bh; cy++)
                 {
                     var row = new System.Text.StringBuilder(((extLo + cy) * s).ToString("F0"));

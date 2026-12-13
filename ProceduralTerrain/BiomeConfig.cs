@@ -877,6 +877,80 @@ namespace ProceduralTerrain
             try { System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, "pt_probe.txt"), _probeBuf.ToString()); } catch { }
         }
 
+        // Build the point's biome-blend contribution list (mirrors the contributions ProbeBlend/BakeBlendedProfiles
+        // build). Shared by the blended-param lookup below so diagnostics see exactly what the carve blends.
+        static List<(string name, int distCells, float frac, float w, CaveProfile prof)> BuildContributions(
+            float worldX, float worldZ, WorldGenerator wg, float s, out float totW)
+        {
+            var profs = _biomeProfiles;
+            var biomeSlot = SetupPointBlend(worldX, worldZ, wg, s,
+                out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center);
+            totW = 0f;
+            var contributions = new List<(string, int, float, float, CaveProfile)>();
+            foreach (var (biomeInt, slot) in biomeSlot)
+            {
+                RunBiomeBFS(slot, pcw, pgSize, maxHops);
+                int distC = _biomeDist![center];
+                if (distC > maxHops) continue;
+                float t = distC * coarseStep / _biomeBlendRadius;
+                float w = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
+                if (w <= 0f) continue;
+                float frac = distC == 0 ? _biomeFrac![center * MaxBiomeSlots + slot] : 1f;
+                w *= frac;
+                if (w <= 0f) continue;
+                totW += w;
+                var prof = profs.TryGetValue((Heightmap.Biome)biomeInt, out var p) ? p : CaveProfile.Default;
+                contributions.Add(($"{(Heightmap.Biome)biomeInt}", distC, frac, w, prof));
+            }
+            if (_coastFade > 0f)
+            {
+                const float SeaLevel = 30f;
+                float h = GroundHeight(worldX, worldZ, wg);
+                float coastW = 1f - Mathf.Clamp01((h - SeaLevel) / _coastFade);
+                if (coastW > 0f)
+                {
+                    var oceanProf = profs.TryGetValue(Heightmap.Biome.Ocean, out var op) ? op : CaveProfile.Default;
+                    totW += coastW;
+                    contributions.Add(($"Ocean(coast)", 0, coastW, coastW, oceanProf));
+                }
+            }
+            return contributions;
+        }
+
+        // Blended per-mode param array at a world XZ (same blend the carve uses), for diagnostics. Null if inactive.
+        public static float[]? BlendedModeParams(string modeName, float worldX, float worldZ, WorldGenerator wg, float s)
+        {
+            var contributions = BuildContributions(worldX, worldZ, wg, s, out float totW);
+            if (totW <= 0f) return null;
+            var pipeline = _pipeline; var bpMap = _biomeParams;
+            for (int mi = 0; mi < pipeline.Length; mi++)
+            {
+                var mode = pipeline[mi];
+                if (!string.Equals(mode.Name, modeName, StringComparison.OrdinalIgnoreCase)) continue;
+                int pc = mode.ParamCount;
+                if (pc == 0) return null;
+                float[] acc = new float[pc];
+                float presentW = 0f;
+                foreach (var (name, _, _, w, _) in contributions)
+                {
+                    if (!System.Enum.TryParse<Heightmap.Biome>(name, out var biome)) biome = Heightmap.Biome.Ocean;
+                    float[][] bmp = bpMap.TryGetValue(biome, out var a) ? a : System.Array.Empty<float[]>();
+                    float[]? mArr = (mi < bmp.Length) ? bmp[mi] : null;
+                    bool present = mArr != null;
+                    if (present) presentW += w;
+                    for (int pii = 0; pii < pc; pii++)
+                    {
+                        if (pii > 0 && !present) continue;
+                        acc[pii] += w * (mArr != null && pii < mArr.Length ? mArr[pii] : 0f);
+                    }
+                }
+                float[] blendedP = new float[pc];
+                ModeDefinition.BlendParams(blendedP, acc, totW, presentW, pc);
+                return blendedP;
+            }
+            return null;
+        }
+
         static void ProbeBlend(float worldX, float worldZ, float worldY, WorldGenerator wg, float s)
         {
             _probeBuf.Clear();
