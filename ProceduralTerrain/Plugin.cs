@@ -433,6 +433,23 @@ namespace ProceduralTerrain
                     v = Mathf.Min(v, rely);
                 outCol[baseIdx + cy] = v;
             }
+            // ABOVE the topmost surface, the raw field (v = rely − n·lamp) PLATEAUS — the noise tracks height, so
+            // it stays ~constant instead of growing. The compose unions this against the growing baseSDF (min), and
+            // where the plateau races the base they cross over column-to-column → surface terracing. Fix: replace the
+            // above-surface field with a proper vertical air distance (0 at the crossing, +s/voxel up) so it's a true
+            // SDF that always stays below baseSDF near the raised surface → clean union. Overhang-safe: only the region
+            // ABOVE the TOPMOST crossing is rewritten (caves/voids are below it, untouched).
+            int topCy = -1;
+            for (int cy = args.bh - 1; cy > 0; cy--)
+                if (outCol[baseIdx + cy] > 0f && outCol[baseIdx + cy - 1] <= 0f) { topCy = cy; break; }
+            if (topCy > 0)
+            {
+                float a = outCol[baseIdx + topCy - 1], b = outCol[baseIdx + topCy];
+                float t = (b == a) ? 0f : (0f - a) / (b - a);
+                float surfY = args.extLoS + (topCy - 1 + t) * args.s;
+                for (int cy = topCy; cy < args.bh; cy++)
+                    outCol[baseIdx + cy] = (args.extLoS + cy * args.s) - surfY;   // growing air distance above the surface
+            }
         }
     }
 
