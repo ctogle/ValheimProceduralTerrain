@@ -326,6 +326,7 @@ namespace ProceduralTerrain
         protected override (string name, float def)[] ParamSpec => _spec;
 
         public override bool SurfaceAnchored => true;
+        public override bool NeedsEikonal => true;   // DRIVE: whole-field redistance (fixes near-surface mush below the crossing) when [eikonal]=true
 
         // Recompute addh (the warped vanilla surface this formation anchors to) at the full-res
         // column position, using BL-interpolated cell params. Mirrors the addh block in BakeColumn.
@@ -1612,6 +1613,21 @@ namespace ProceduralTerrain
                         System.IO.Directory.CreateDirectory(PTConfigDir);
                         System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_composedump.txt"), sb?.ToString() ?? "");
                         Log.LogWarning($"[PT-composedump] wrote pt_composedump.txt — voxel({vx},{vz}) zone({ox},{oz}), {((sb?.Length ?? 0) > 80 ? "captured" : "EMPTY — column not in carved zone?")}.");
+
+                        // HEIGHTMAP ROW: effectiveH (GroundHeight = vanilla + canvas/caldera) across 64 cols in +X at the
+                        // probe Z. Terracing in the heightmap mode (e.g. caldera bakeres=6) shows here as stepped Δh.
+                        var hrow = new System.Text.StringBuilder();
+                        hrow.AppendLine($"# pt_composedump_hrow @ world({wx:F1},{wz:F1}) +X, 64 cols, effectiveH (GroundHeight)");
+                        hrow.AppendLine("col,wx,effectiveH,dH");
+                        float prevH = float.NaN;
+                        for (int col = 0; col < 64; col++)
+                        {
+                            float cwx = wx + col * s;
+                            float h = GroundHeight(cwx, wz, wg);
+                            hrow.AppendLine($"{col},{cwx:F1},{h:F3},{(float.IsNaN(prevH) ? "" : (h - prevH).ToString("F3"))}");
+                            prevH = h;
+                        }
+                        System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_composedump_hrow.txt"), hrow.ToString());
                     }
                 }
                 catch (Exception e) { Log.LogError($"[PT-composedump] exception: {e}"); }
