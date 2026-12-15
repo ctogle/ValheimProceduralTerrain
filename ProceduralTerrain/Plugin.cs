@@ -967,8 +967,8 @@ namespace ProceduralTerrain
         static float _bakeRadius = 0f;
         static int   _bakeStep   = 8;
         internal static bool _bakeVanilla = false;  // false = skip unmodified (no active mode) zones from the bake file; they carve live via VanillaFill (~11ms) and don't inflate the bake. true = bake every zone.
-        internal static bool _bakeCrossings = false; // true = store columns as sign-crossings (v6, ~14x smaller) instead of dense distance bands (v5). Surface is exact; off-surface distances are a hydrated ramp.
-        internal static bool _bakeCross32 = false;   // true = store crossing positions as float32 (v7) instead of ushort×256 (v6). Fixes the zone-level shelf from the 16-bit delta overflowing >256 voxels above extLo (tall calderas). ~2x the crossing bytes.
+        internal static bool _bakeCrossings = true;  // true = store columns as sign-crossings (v6, ~14x smaller) instead of dense distance bands (v5). Surface is exact; off-surface distances are a hydrated ramp.
+        internal static bool _bakeCross32 = true;    // true = store crossing positions as float32 (v7) instead of ushort×256 (v6). Fixes the zone-level shelf from the 16-bit delta overflowing >256 voxels above extLo (tall calderas). ~2x the crossing bytes.
         internal static System.Collections.Generic.HashSet<Heightmap.Biome> _modifiedBiomes = new System.Collections.Generic.HashSet<Heightmap.Biome>();  // biomes with an active-mode profile; a zone touching none is pure vanilla (skip the blend)
         // Sparse per-zone bake (file v3). Per coarse column (col = xs*nsz + zs) we store only the
         // non-saturated band [colYLo .. colYLo+colYLen) plus the saturated fill below/above it. `step` is
