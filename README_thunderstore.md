@@ -55,8 +55,9 @@ pt_bakeinfo                — bake status: file, whether it's loaded/serving, r
 pt_bakestats               — timing and resource stats from the last bake.
 pt_bakemap [radius]        — render a PNG map of which zones are and aren't baked.
 pt_listbakes [server]      — list local bake files and sizes; 'server' queries the server.
-pt_bakereload              — reload the bake file without restarting (after uploading a
-                             .bin to a running server).
+pt_bakereload [file]       — re-skin loaded zones so baked ones show at full res. 'file'
+                             also reloads the bake file (after uploading a .bin to a
+                             running server).
 pt_download                — download the server's bake for this world into your local one.
 pt_clearbake [file|server] — delete a bake file (default: this world).
 ```

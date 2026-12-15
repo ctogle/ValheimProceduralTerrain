@@ -2372,15 +2372,19 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] vegdump: {e}"); }
             });
-            new Terminal.ConsoleCommand("pt_bakereload", "pt_bakereload — re-scan and load the bake file without restarting (use after uploading a .bin to a running server), then recarve loaded zones", _ =>
+            new Terminal.ConsoleCommand("pt_bakereload", "pt_bakereload [file] — re-skin all loaded zones (baked zones come back full-res from the in-memory index, which the rolling bake keeps current). 'file' also closes + re-scans the bake file first (use after uploading a .bin to a running server; not while the rolling bake is writing)", args =>
             {
                 try
                 {
-                    _bakeLoadAttempted = false;   // LoadBakeFile self-closes the old stream + re-checks the file
-                    LoadBakeFile();
-                    _bakeLoadAttempted = true;
-                    _hotReloadPending  = true;    // re-serve loaded zones from the (now present) bake
-                    var msg = $"[PT] bakereload: {(_bakeIndex != null ? _bakeIndex.Count + " zones indexed" : "no bake found — still live-carving")}; scheduling recarve.";
+                    bool reloadFile = args.Length >= 2 && args[1].Equals("file", StringComparison.OrdinalIgnoreCase);
+                    if (reloadFile)
+                    {
+                        _bakeLoadAttempted = false;   // LoadBakeFile self-closes the old stream + re-checks the file
+                        LoadBakeFile();
+                        _bakeLoadAttempted = true;
+                    }
+                    _hotReloadPending  = true;    // re-serve loaded zones from the bake (RecarveAll next frame)
+                    var msg = $"[PT] bakereload{(reloadFile ? " file" : "")}: {(_bakeIndex != null ? _bakeIndex.Count + " zones indexed" : "no bake found — still live-carving")}; scheduling re-skin.";
                     Log.LogInfo(msg); Console.instance?.Print(msg);
                 }
                 catch (Exception e) { Log.LogError($"[PT] bakereload: {e}"); }
