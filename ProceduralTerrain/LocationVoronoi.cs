@@ -399,23 +399,122 @@ namespace ProceduralTerrain
         }
 
         static readonly object _netLock = new object();
-        static CorridorNetwork? _netCache;
-        static (int graphId, float cov, float merge, float clr, float over, float water, float goal, int biomeMask) _netKey;
+        // Keyed, not single-slot: canals and sewers ask for different networks; one slot made them evict each other.
+        // Keys carry graphId, so a rebuilt graph naturally misses; old entries are dropped when the graph changes.
+        static readonly Dictionary<(int graphId, float cov, float merge, float clr, float over, float water, float goal, int biomeMask), CorridorNetwork> _nets = new();
 
         // Build (or reuse) the corridor network. coverage subsamples coast mouths (density). minClearance drops atria
         // in location footprints. waterY = canal floor. inlandGoal = how far each canal aims inland.
         // biomeMask = OR of Heightmap.Biome values the mode carves in (0 = no biome filter). Junctions/atriums outside
         // the mask are dropped so the network == what the carve actually places (biomemajority parity).
+        static int _netBuilds;
+        static readonly object _netBuildLock = new object();
+        [ThreadStatic] static double _nbRouteMs, _nbJuncMs;
+        [ThreadStatic] static string? _nbCounts;
         public static CorridorNetwork? GetNetwork(float steiner, float clearance, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask)
         {
             var g = Get(steiner, clearance);
             var wg = WorldGenerator.instance;
             if (g == null || wg == null) return null;
             var k = (_graphId, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
-            lock (_netLock) { if (_netCache != null && _netKey.Equals(k)) return _netCache; }
-            var net = BuildNetwork(g, wg, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
-            lock (_netLock) { _netCache = net; _netKey = k; }
+            lock (_netLock) { if (_nets.TryGetValue(k, out var hit)) return hit; }
+            // Single-flight (as Get): the build takes tens of seconds on first contact, and every canal/sewer zone on
+            // every worker thread asks at once — without this they ALL build it in parallel (measured: 2 × 76s).
+            lock (_netBuildLock)
+            {
+            lock (_netLock) { if (_nets.TryGetValue(k, out var hit)) return hit; }
+            long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            uint gh = GraphHash(g);
+            int nk = NetKey(gh, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            CorridorNetwork? net = null;
+            var blob = Plugin.TryReadNetBlob(nk);
+            if (blob != null) net = DeserializeNetwork(blob, gh);
+            double _ms;
+            if (net != null)
+            {
+                _ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Plugin.Log.LogInfo($"[PT-corridornet] loaded {nk:X8} from bake in {_ms:F0}ms (canals={net.Canals.Count} atriums={net.Atriums.Count}) biomeMask={biomeMask}");
+            }
+            else
+            {
+            net = BuildNetwork(g, wg, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            _ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            int _nb = System.Threading.Interlocked.Increment(ref _netBuilds);
+            if (_nb <= 50 || _nb % 100 == 0)
+                Plugin.Log.LogInfo($"[PT-corridornet] build #{_nb} {_ms:F0}ms (routes={_nbRouteMs:F0} junctions={_nbJuncMs:F0}; {_nbCounts}) biomeMask={biomeMask} waterY={waterY} coverage={coverage} (cached: {_nets.Count + 1}){(blob != null ? " [bake copy rejected]" : "")}");
+            try { Plugin.SaveNetBlob(nk, SerializeNetwork(net, gh)); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridornet] serialize failed: {e}"); }
+            }
+            lock (_netLock)
+            {
+                foreach (var old in new List<(int, float, float, float, float, float, float, int)>(_nets.Keys))
+                    if (old.Item1 != k.Item1) _nets.Remove(old);   // stale graph
+                _nets[k] = net;
+            }
             return net;
+            }
+        }
+
+        // ---- persistence (stored in the bake; see Plugin.SaveNetBlob) ----
+        const uint NetMagic = 0x574E5450u;   // "PTNW"
+        const float NetCell = 128f;
+        static int _ghFor = -1; static uint _ghVal;
+        static uint Fnv(uint h, uint v) { for (int i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFF; h *= 16777619u; } return h; }
+        static uint Fb(float f) => BitConverter.ToUInt32(BitConverter.GetBytes(f), 0);
+        // Content hash of the graph (vertices + clearances + edges) — tracks the location set, not the session.
+        static uint GraphHash(CorridorGraph g)
+        {
+            lock (_netLock) if (_ghFor == _graphId) return _ghVal;
+            uint h = 2166136261u;
+            h = Fnv(h, (uint)g.Verts.Length); h = Fnv(h, (uint)g.Edges.Length);
+            for (int i = 0; i < g.Verts.Length; i++) { h = Fnv(h, Fb(g.Verts[i].x)); h = Fnv(h, Fb(g.Verts[i].y)); h = Fnv(h, Fb(g.VertClearance[i])); }
+            h = Fnv(h, Fb(g.SteinerSpacing)); h = Fnv(h, Fb(g.Clearance));
+            lock (_netLock) { _ghFor = _graphId; _ghVal = h; }
+            return h;
+        }
+        static int NetKey(uint gh, float cov, float merge, float clr, float over, float water, float goal, int mask)
+        {
+            uint h = Fnv(2166136261u, gh);
+            foreach (var f in new[] { cov, merge, clr, over, water, goal }) h = Fnv(h, Fb(f));
+            h = Fnv(h, (uint)mask); h = Fnv(h, 1u /* format */);
+            return (int)h;
+        }
+        static byte[] SerializeNetwork(CorridorNetwork n, uint gh)
+        {
+            using var ms = new System.IO.MemoryStream();
+            using var bw = new System.IO.BinaryWriter(ms);
+            bw.Write(NetMagic); bw.Write((ushort)1); bw.Write(gh); bw.Write(NetCell);
+            bw.Write(n.Canals.Count);
+            foreach (var c in n.Canals) { bw.Write(c.Length); foreach (var p in c) { bw.Write(p.x); bw.Write(p.y); bw.Write(p.z); } }
+            bw.Write(n.Atriums.Count);
+            foreach (var a in n.Atriums)
+            {
+                bw.Write(a.Pos.x); bw.Write(a.Pos.y); bw.Write(a.Conv);
+                int ln = a.Links?.Length ?? 0; bw.Write(ln);
+                for (int i = 0; i < ln; i++) { bw.Write(a.Links![i].x); bw.Write(a.Links[i].y); }
+            }
+            bw.Flush();
+            return ms.ToArray();
+        }
+        static CorridorNetwork? DeserializeNetwork(byte[] b, uint gh)
+        {
+            try
+            {
+                using var br = new System.IO.BinaryReader(new System.IO.MemoryStream(b));
+                if (br.ReadUInt32() != NetMagic || br.ReadUInt16() != 1 || br.ReadUInt32() != gh) return null;
+                float cell = br.ReadSingle();
+                int nc = br.ReadInt32(); var canals = new List<Vector3[]>(nc);
+                for (int i = 0; i < nc; i++) { int m = br.ReadInt32(); var pl = new Vector3[m]; for (int j = 0; j < m; j++) pl[j] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle()); canals.Add(pl); }
+                int na = br.ReadInt32(); var atr = new List<Atrium>(na);
+                for (int i = 0; i < na; i++)
+                {
+                    var a = new Atrium { Pos = new Vector2(br.ReadSingle(), br.ReadSingle()), Conv = br.ReadInt32() };
+                    int ln = br.ReadInt32(); a.Links = new Vector2[ln];
+                    for (int j = 0; j < ln; j++) a.Links[j] = new Vector2(br.ReadSingle(), br.ReadSingle());
+                    atr.Add(a);
+                }
+                return new CorridorNetwork(canals, atr, cell);
+            }
+            catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridornet] bake copy unreadable: {e.Message}"); return null; }
         }
 
         static CorridorNetwork BuildNetwork(CorridorGraph g, WorldGenerator wg, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask)
@@ -431,6 +530,7 @@ namespace ProceduralTerrain
             var usedEdges = new HashSet<long>();              // dedupe routed edges
             long EK(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
 
+            long _tr0 = System.Diagnostics.Stopwatch.GetTimestamp();
             for (int v = 0; v < nv; v++)
             {
                 if (isOcean[v]) continue;
@@ -457,6 +557,8 @@ namespace ProceduralTerrain
 
             // atriums = network junctions (≥3 distinct routed edges meet), clearance-ok, non-ocean, biome-INTERIOR
             // (not on a biome edge → avoids half-in-the-wrong-biome rooms), clustered.
+            long _tj0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _nbRouteMs = (_tj0 - _tr0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             int cJunc = 0, cRejOcean = 0, cRejClear = 0, cRejEdge = 0, cRejShallow = 0, cRejBiome = 0;
             var cand = new List<int>();
             for (int v = 0; v < nv; v++)
@@ -474,6 +576,8 @@ namespace ProceduralTerrain
                 if (wg.GetBiomeArea(new Vector3(g.Verts[v].x, 0f, g.Verts[v].y)) == Heightmap.BiomeArea.Edge) { cRejEdge++; continue; }
                 cand.Add(v);
             }
+            _nbJuncMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tj0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _nbCounts = $"verts={nv} mouths={cMouthUsed} routed={cRouted} junctions={cJunc}";
             cand.Sort((a, b) => usedDeg[a] != usedDeg[b] ? usedDeg[b].CompareTo(usedDeg[a]) : a.CompareTo(b));
             var atriums = new List<Atrium>();
             float mr2 = mergeRadius > 0f ? mergeRadius * mergeRadius : 0f;
@@ -497,7 +601,7 @@ namespace ProceduralTerrain
             }
             _netBuildStats = $"verts={nv} | coastMouths={cCoast} →cov{coverage:F2}→ used={cMouthUsed} | routed={cRouted} (fail={cRouteFail}) | junctions(deg≥3)={cJunc} →rejOcean={cRejOcean} rejWrongBiome={cRejBiome} rejShallow={cRejShallow}(need surfH≥{waterY + minOverburden:F0}) rejClear={cRejClear}(minClr={minClearance:F0}) rejBiomeEdge={cRejEdge} → candidates={cand.Count} →mergeClustered→ atriums={atriums.Count}. canals={canals.Count}";
             Debug.Log("[PT-net] " + _netBuildStats);
-            return new CorridorNetwork(canals, atriums, 128f);
+            return new CorridorNetwork(canals, atriums, NetCell);
         }
         internal static string _netBuildStats = "(none)";
 

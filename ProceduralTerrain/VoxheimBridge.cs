@@ -307,7 +307,7 @@ namespace ProceduralTerrain
             if (context.Floor.Y < c.extLo && System.Threading.Interlocked.Increment(ref _floorGapN) <= 20)
                 Plugin.Log.LogWarning($"[PT-floorgap] zone({ox},{oz}) voxheimFloor={context.Floor.Y} < carveExtLo={c.extLo}: [{context.Floor.Y},{c.extLo}) is outside PT's field (served as Voxheim default = air)");
             if (c.extLo + c.bh - 1 > context.InitialScanHi + 5)
-                Plugin.Log.LogWarning($"[PT-bounds] zone({ox},{oz}) voxScan=[{context.InitialScanLo},{context.InitialScanHi}] carveExt=[{c.extLo},{c.extLo + c.bh - 1}] bh={c.bh} — widened above voxScan");
+                Plugin.Log.LogDebug($"[PT-bounds] zone({ox},{oz}) voxScan=[{context.InitialScanLo},{context.InitialScanHi}] carveExt=[{c.extLo},{c.extLo + c.bh - 1}] bh={c.bh} — widened above voxScan");
 
             // Sparse consume: Carve stored only the deviating band per column (the rest is served by the
             // SolidFloorRule default). Replay the runs — EXCEPT columns under location groundwork, which are

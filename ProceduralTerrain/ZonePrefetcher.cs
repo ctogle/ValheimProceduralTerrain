@@ -119,7 +119,7 @@ namespace ProceduralTerrain
                 catch (Exception e)
                 {
                     Interlocked.Increment(ref _failed);
-                    Plugin.Log.LogWarning($"[PT-prefetch] carve ({z.ox},{z.oz}) failed: {e.GetType().Name}: {e.Message}");
+                    Plugin.Log.LogWarning($"[PT-prefetch] carve ({z.ox},{z.oz}) failed: {e}");
                 }
                 finally { lock (_lock) _inFlight.Remove(z); }
 

@@ -206,11 +206,14 @@ namespace ProceduralTerrain
             bool anyPipelineActive = false;   // assigned after BakeSdfSetup populates _cb.bkModeParams
             if (!fromBake)
             {
+            SetupMarkReset();
             InitNoise();
+            SetupMark("noise");
 
             int   cw4     = cw4Early;
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
+            _setupTopStr = SetupTop(5);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
 
             ModeActivity(knownVanilla, out anyPipelineActive, out bool any3dActive);
             // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
@@ -588,7 +591,7 @@ namespace ProceduralTerrain
             double _pms(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             double _ptot = _pms(_ph0, _phSparse);
             if (_ptot > 5.0)
-                (_ptot > 2000.0 ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
+                (_ptot > 2000.0 ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
 
             if (_dumpZonesRemaining > 0)
             {
@@ -709,7 +712,82 @@ namespace ProceduralTerrain
         // world-Y lattices → the interpolated surface lands up to a voxel apart (measured: pt_rangediff, whole
         // surface layers flipping at coarseY=4) → steps at zone seams. Snapping extLo to a multiple of CellVoxY
         // puts every buffer on the same world lattice. No-op at coarseY=1 (full-res bake).
+        // The mode's corridor-network request. Args are the PEAK over biomes using the mode (unblended), so every zone
+        // asks for the identical network → one build, cached (see LocationVoronoi.GetNetwork). fb* = the cell's
+        // blended values (a floor for the peak). Shared by the carve and WarmCorridorNetworks so their keys match.
+        internal static LocationVoronoi.CorridorNetwork? GetModeNetwork(int mi, float fbCov, float fbMrg, float fbRad, float fbMinD,
+                                                                        float fbChainN, float fbChainStep, float biomeMajority, out int biomeMask)
+        {
+            float Peak(int idx, float fb) { float pk = fb; foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && idx < bp[mi].Length && bp[mi][idx] > pk) pk = bp[mi][idx]; } return pk; }
+            float covP = Peak(6, fbCov), mergeP = Peak(58, fbMrg), radP = Peak(56, fbRad), minDP = Peak(63, fbMinD);
+            float inlandGoal = Peak(26, fbChainN) * Mathf.Abs(Peak(27, fbChainStep));
+            float minClr = (radP > 0f ? radP : 0f) + Mathf.Max(Plugin._corridorClearance, 20f);   // rim clears locations
+            // biome mask = biomes whose params use THIS mode (parity with the biomemajority gate). 0 = no filter
+            // (mode carves everywhere). Confines the sewer network to its biome(s).
+            int mask = 0;
+            if (biomeMajority > 0f)
+                foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) mask |= (int)kv.Key; }
+            biomeMask = mask;
+            return LocationVoronoi.GetNetwork(Plugin._corridorSteiner, Plugin._corridorClearance,
+                                              covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, mask);
+        }
+
+        // Build the global corridor graph + every chain-routed mode's network in the BACKGROUND as soon as the location
+        // set is known, instead of on the first canal zone (measured: 76s, every canal zone + the spawn gate blocked
+        // behind it). Builds are single-flighted, so a carve arriving mid-warm-up just waits for the same build.
+        static int _warmGen;
+        internal static void WarmCorridorNetworks()
+        {
+            if (!_corridorGraph) return;
+            int gen = System.Threading.Interlocked.Increment(ref _warmGen);
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    LocationVoronoi.Get(_corridorSteiner, _corridorClearance);
+                    double gMs = sw.Elapsed.TotalMilliseconds;
+                    var pipeline = _pipeline; int nets = 0;
+                    for (int mi = 0; mi < pipeline.Length; mi++)
+                    {
+                        if (gen != _warmGen) return;   // superseded (new location set / reload)
+                        float route = 0f, maj = 0f;
+                        foreach (var kv in _biomeParams)
+                        {
+                            var bp = kv.Value; if (bp == null || mi >= bp.Length || bp[mi] == null) continue;
+                            if (bp[mi].Length > 55 && bp[mi][55] > route) route = bp[mi][55];
+                            if (bp[mi].Length > 42 && bp[mi][42] > maj) maj = bp[mi][42];
+                        }
+                        if (route <= 0.5f) continue;
+                        GetModeNetwork(mi, 0f, 0f, 0f, 0f, 0f, 0f, maj, out _);
+                        nets++;
+                    }
+                    Log.LogInfo($"[PT-corridorwarm] graph {gMs:F0}ms + {nets} mode network(s), total {sw.Elapsed.TotalMilliseconds:F0}ms (background, at location load)");
+                }
+                catch (Exception e) { Log.LogWarning($"[PT-corridorwarm] failed: {e}"); }
+            });
+        }
+
         static int AlignDownY(int y) { int c = CellVoxY; int r = ((y % c) + c) % c; return y - r; }
+        // Setup-phase section timer (BakeSdfSetup breakdown for slow-carve [PT-phases] lines). SetupMark(label) books the
+        // time since the previous mark under label; per-thread, reset per carve.
+        [ThreadStatic] static List<(string label, double ms)>? _setupMarks;
+        [ThreadStatic] static long _setupMarkT;
+        [ThreadStatic] static string? _setupTopStr;
+        static void SetupMarkReset() { (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        static void SetupMark(string label)
+        {
+            long t = System.Diagnostics.Stopwatch.GetTimestamp();
+            _setupMarks?.Add((label, (t - _setupMarkT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
+            _setupMarkT = t;
+        }
+        static string SetupTop(int n)
+        {
+            if (_setupMarks == null || _setupMarks.Count == 0) return "";
+            var agg = new Dictionary<string, double>();
+            foreach (var (l, ms) in _setupMarks) agg[l] = (agg.TryGetValue(l, out var v) ? v : 0) + ms;
+            return string.Join(" ", agg.OrderByDescending(kv => kv.Value).Take(n).Select(kv => $"{kv.Key}={kv.Value:F0}"));
+        }
         [ThreadStatic] static int _lastFixpointHops;
         [ThreadStatic] internal static bool _forceFreshCarve;      // pt_rangediff: skip the bake serve
         [ThreadStatic] internal static bool _forceRangeOverride;   // pt_rangediff: carve on the caller's range (old live behaviour)
@@ -1444,6 +1522,7 @@ namespace ProceduralTerrain
                 }
             }
 
+            SetupMark("prep+grad");
             // Main coarse cell loop
             for (int cx4 = 0; cx4 < cw4; cx4++)
             for (int cz4 = 0; cz4 < cw4; cz4++)
@@ -1492,6 +1571,7 @@ namespace ProceduralTerrain
                 float xzStep  = cvXZ * s;                        // XZ world spacing
                 float yStep   = cvY  * s;                        // Y world spacing (aniso-aware eikonal below)
 
+                SetupMark("cells");
                 // (1) init the running field = groundworked base column per cell; cache hCell/floorY.
                 for (int cx4 = 0; cx4 < cw4; cx4++)
                 for (int cz4 = 0; cz4 < cw4; cz4++)
@@ -1518,8 +1598,12 @@ namespace ProceduralTerrain
 
                 // (2) per mode: [derive incoming] -> bake -> compose -> redistance.
                 bool firstBlobViz = true;   // only the first surface_blobs mode clears the zone overlay; later ones append
+                SetupMark("runinit");
+                string? prevMode = null;
                 foreach (var mode in pipeline)
                 {
+                    if (prevMode != null) SetupMark(prevMode);
+                    prevMode = mode.Name;
                     int mi = mode.PipelineIndex;
                     if (mi < 0) continue;
 
@@ -2252,17 +2336,7 @@ namespace ProceduralTerrain
                             // slightly every zone; feeding those to GetNetwork changed the cache key per zone → the
                             // whole global network rebuilt every carve → stall. Use the peak (unblended, max over
                             // biomes using the mode), identical everywhere → one build, cached.
-                            float Peak(int idx, float fb) { float pk = fb; foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && idx < bp[mi].Length && bp[mi][idx] > pk) pk = bp[mi][idx]; } return pk; }
-                            float covP = Peak(6, coverage), mergeP = Peak(58, atriumMrg), radP = Peak(56, atriumRad), minDP = Peak(63, atriumMinD);
-                            float inlandGoal = Peak(26, chainN) * Mathf.Abs(Peak(27, chainStep));
-                            float minClr = (radP > 0f ? radP : 0f) + Mathf.Max(Plugin._corridorClearance, 20f);   // rim clears locations
-                            // biome mask = biomes whose params use THIS mode (parity with the biomemajority gate). 0 =
-                            // no filter (mode carves everywhere). Confines the sewer network to its biome(s).
-                            int biomeMask = 0;
-                            if (biomeMajority > 0f)
-                                foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) biomeMask |= (int)kv.Key; }
-                            var net = LocationVoronoi.GetNetwork(Plugin._corridorSteiner, Plugin._corridorClearance,
-                                                                 covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, biomeMask);
+                            var net = GetModeNetwork(mi, coverage, atriumMrg, atriumRad, atriumMinD, chainN, chainStep, biomeMajority, out int biomeMask);
                             if (net != null)
                             {
                                 float cStep = Mathf.Max(1f, Mathf.Abs(chainStep));
@@ -2738,7 +2812,9 @@ namespace ProceduralTerrain
                     // this per-mode pass is what makes fine coarseXZ explode, so it's off by default).
                     if (needsEikonal) RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2);
                 }
+                if (prevMode != null) SetupMark(prevMode);
             }
+            SetupMark("tail");
         }
 
         // Topmost surface elevation (world units) from a coarse SDF column [baseIdx .. baseIdx+ch).

@@ -192,13 +192,16 @@ namespace ProceduralTerrain
                         { Log.LogWarning($"[ProceduralTerrain] bake: incomplete/corrupt (cnt={cnt}, indexOff={indexOff}) — likely an interrupted bake. Ignoring; rebake."); fs.Dispose(); return; }
                         fs.Seek(indexOff, SeekOrigin.Begin);
                         var idx = new Dictionary<(int, int), (long, int)>(cnt);
+                        var netIdx = new Dictionary<int, (long, int)>();
                         for (int i = 0; i < cnt; i++)
                         {
                             int ox = pr.ReadInt32(), oz = pr.ReadInt32();
                             long off = pr.ReadInt64(); int len = pr.ReadInt32();
-                            idx[(ox, oz)] = (off, len);
+                            if (ox == NetSlotOx) netIdx[oz] = (off, len);   // corridor-network block, not a zone
+                            else idx[(ox, oz)] = (off, len);
                         }
                         _bakeIndex = idx;
+                        _bakeNetIndex = netIdx;
                         _bakeStream = fs;             // KEEP OPEN for per-zone seeks
                         _bakeFileStep = _bakeStep;    // v4 treated as current
                         Log.LogInfo($"[ProceduralTerrain] Bake streamed: {cnt} zones (v{(Plugin._bakeFileV6 ? 6 : 5)}), index-only, from {path}");
@@ -361,7 +364,7 @@ namespace ProceduralTerrain
             lock (_bakeStreamLock)
             {
                 try { _bakeStream?.Dispose(); } catch { }
-                _bakeStream = null; _bakeIndex = null;
+                _bakeStream = null; _bakeIndex = null; _bakeNetIndex = null;
                 _bakeZoneCache.Clear(); _bakeCacheOrder.Clear();
             }
         }
@@ -977,6 +980,8 @@ namespace ProceduralTerrain
                     _rollZoneDataEnd = fr.ReadInt64();
                     _rollIndex = new List<(int, int, long, int)>(_bakeIndex?.Count ?? 0);
                     if (_bakeIndex != null) foreach (var kv in _bakeIndex) _rollIndex.Add((kv.Key.Item1, kv.Key.Item2, kv.Value.off, kv.Value.len));
+                    if (_bakeNetIndex != null) foreach (var kv in _bakeNetIndex) _rollIndex.Add((NetSlotOx, kv.Key, kv.Value.off, kv.Value.len));
+                    else _bakeNetIndex = new Dictionary<int, (long off, int len)>();
                     _bakeCrossings = _bakeFileV6;   // append in the file's existing format
                     _bakeCross32   = Plugin._bakeFileCross32;
                     Plugin.Log.LogInfo($"[PT-rolling] opened existing bake ({_rollIndex.Count} zones, v{(_bakeFileCross32 ? 7 : _bakeFileV6 ? 6 : 5)}) for append → {path}");
@@ -996,6 +1001,7 @@ namespace ProceduralTerrain
                     _rollIndex = new List<(int, int, long, int)>();
                     _bakeData = null;
                     _bakeIndex = new Dictionary<(int, int), (long off, int len)>();
+                    _bakeNetIndex = new Dictionary<int, (long off, int len)>();
                     _bakeFileStep = _bakeStep;
                     Plugin._bakeFileV6 = _bakeCrossings;
                     Plugin._bakeFileCross32 = _bakeCross32;
@@ -1003,6 +1009,9 @@ namespace ProceduralTerrain
                     RollingWriteIndexFooterLocked();   // make the empty file valid/loadable
                     Plugin.Log.LogInfo($"[PT-rolling] created new bake (v{(_bakeCross32 ? 7 : _bakeCrossings ? 6 : 5)}) → {path}");
                 }
+                // Networks built before the rolling file was writable (warm-up at world start) land now.
+                foreach (var (nk, nb) in _pendingNetBlobs) AppendNetLocked(nk, nb);
+                _pendingNetBlobs.Clear();
             }
             return true;
         }
@@ -1010,7 +1019,7 @@ namespace ProceduralTerrain
         internal static List<(int ox, int oz)> RollingPersistedKeys()
         {
             var r = new List<(int, int)>();
-            lock (_bakeStreamLock) if (_rollIndex != null) foreach (var e in _rollIndex) r.Add((e.ox, e.oz));
+            lock (_bakeStreamLock) if (_rollIndex != null) foreach (var e in _rollIndex) if (e.ox != NetSlotOx) r.Add((e.ox, e.oz));
             return r;
         }
 
@@ -1068,6 +1077,60 @@ namespace ProceduralTerrain
                 foreach (var b in blocks) System.Buffers.ArrayPool<byte>.Shared.Return(b.blk);
             }
             return blocks.Count;
+        }
+
+        // ---- Corridor networks stored in the bake ----------------------------------------------------------------
+        // A network is a pure function of (seed, cfg, location set, its args); the file is already keyed by seed+cfg
+        // and the block key hashes the location graph + args. Stored as an index entry with ox = NetSlotOx and
+        // oz = key, so older readers just see one zone they never ask for. Appended through the rolling path.
+        internal const int NetSlotOx = int.MinValue;
+        internal static Dictionary<int, (long off, int len)>? _bakeNetIndex;
+        static readonly List<(int key, byte[] blob)> _pendingNetBlobs = new List<(int, byte[])>();
+
+        internal static byte[]? TryReadNetBlob(int key)
+        {
+            EnsureBakeLoaded();
+            lock (_bakeStreamLock)
+            {
+                if (_bakeStream == null || _bakeNetIndex == null || !_bakeNetIndex.TryGetValue(key, out var loc)) return null;
+                try
+                {
+                    var b = new byte[loc.len];
+                    _bakeStream.Seek(loc.off, SeekOrigin.Begin);
+                    int read = 0;
+                    while (read < loc.len) { int n = _bakeStream.Read(b, read, loc.len - read); if (n <= 0) return null; read += n; }
+                    return b;
+                }
+                catch (Exception e) { Log.LogWarning($"[PT-corridornet] bake read failed: {e.Message}"); return null; }
+            }
+        }
+
+        internal static void SaveNetBlob(int key, byte[] blob)
+        {
+            lock (_bakeStreamLock)
+            {
+                if (_bakeStream != null && _bakeStream.CanWrite && _rollIndex != null) AppendNetLocked(key, blob);
+                else { _pendingNetBlobs.RemoveAll(p => p.key == key); _pendingNetBlobs.Add((key, blob)); }
+            }
+        }
+
+        // Caller holds _bakeStreamLock and the rolling stream is open.
+        static void AppendNetLocked(int key, byte[] blob)
+        {
+            if (_bakeNetIndex == null) _bakeNetIndex = new Dictionary<int, (long off, int len)>();
+            if (_bakeNetIndex.ContainsKey(key)) return;
+            try
+            {
+                _bakeStream.Seek(_rollZoneDataEnd, SeekOrigin.Begin);
+                long off = _bakeStream.Position;
+                _bakeStream.Write(blob, 0, blob.Length);
+                _rollZoneDataEnd = _bakeStream.Position;
+                _rollIndex.Add((NetSlotOx, key, off, blob.Length));
+                _bakeNetIndex[key] = (off, blob.Length);
+                RollingWriteIndexFooterLocked();
+                Log.LogInfo($"[PT-corridornet] saved network {key:X8} to bake ({blob.Length / 1024f:F0} KB)");
+            }
+            catch (Exception e) { Log.LogWarning($"[PT-corridornet] bake save failed: {e}"); }
         }
 
         // Write the full index + footer at _rollZoneDataEnd and patch the header zone count. Caller holds _bakeStreamLock.

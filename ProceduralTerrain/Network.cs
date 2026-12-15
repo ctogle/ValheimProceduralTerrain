@@ -157,6 +157,7 @@ namespace ProceduralTerrain
             {
                 _locationsCached  = true;
                 _hotReloadPending = true;
+                WarmCorridorNetworks();   // build the canal corridor network now, off-thread, not on the first canal zone
                 Log.LogInfo($"[ProceduralTerrain] Received {_locationPositions.Count} location instances from server — rebuilt {rebuilt} into m_locationInstances ({noType} unknown type) — scheduling recarve.");
             }
             // Server connection confirmed. Auto-download the bake only if opted in — otherwise rolling bake fills

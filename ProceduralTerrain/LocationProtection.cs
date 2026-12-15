@@ -74,6 +74,7 @@ namespace ProceduralTerrain
             if (buried > 0) Log.LogInfo($"[ProceduralTerrain] {buried} buried-type location(s) excluded from protection.");
             _locationsCached  = true;
             _hotReloadPending = true;
+            WarmCorridorNetworks();   // build the canal corridor network now, off-thread, not on the first canal zone
             Log.LogInfo($"[ProceduralTerrain] Location cache built: {_locationPositions.Count} location(s) loaded.");
         }
 
