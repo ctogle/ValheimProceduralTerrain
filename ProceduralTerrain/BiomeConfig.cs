@@ -502,6 +502,8 @@ namespace ProceduralTerrain
                             _biomeBlendSmooth = !(v == "0" || v == "false");
                         if (k == "transitionblurpasses" && int.TryParse(v, out int tbp))
                             _transitionBlurPasses = Mathf.Max(0, tbp);
+                        if (k == "neighborfieldcachemb" && int.TryParse(v, out int nfc))
+                            NeighborFieldCache.CapBytes = (long)Mathf.Max(0, nfc) << 20;   // perf-only → not in the bake cfg-hash
                         if (k == "fixpointmaxzones" && int.TryParse(v, out int fmz))
                             _fixpointMaxZones = Mathf.Max(1, fmz);
                         if (k == "coastfade" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float cf))

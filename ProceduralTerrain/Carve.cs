@@ -37,6 +37,59 @@ namespace ProceduralTerrain
         public float[][]? bkModeBaseline;
     }
 
+    // Raw (pre-blur) fields built by ComputeZoneFaceCache while EnsureFixpoint walks neighbours. The neighbour's own
+    // Carve later takes its field from here instead of re-running FillPhase1/VanillaFill. Exact reuse: both paths
+    // build through the same helpers, and a hit requires the same extLo/bh/bw and no Voxheim heightGrid (bake /
+    // prefetch path). Byte-capped (neighborfieldcachemb, 0 = off), oldest-first eviction; cleared on cfg reload.
+    static class NeighborFieldCache
+    {
+        sealed class Entry { public int extLo, bh, bw; public float[] f = null!; }
+        static readonly Dictionary<(int, int), Entry> _map = new();
+        static readonly LinkedList<(int, int)> _order = new();
+        static readonly object _lock = new();
+        static long _bytes;
+        internal static long CapBytes = 256L << 20;
+        internal static long Hits, Puts, Evictions;
+
+        internal static void Put(int ox, int oz, int extLo, int bh, int bw, float[] buf)
+        {
+            if (CapBytes <= 0) return;
+            int n = bw * bh * bw;
+            long sz = (long)n * 4;
+            if (sz > CapBytes) return;
+            var e = new Entry { extLo = extLo, bh = bh, bw = bw, f = new float[n] };
+            Array.Copy(buf, e.f, n);
+            lock (_lock)
+            {
+                if (_map.TryGetValue((ox, oz), out var old)) { _bytes -= (long)old.f.Length * 4; _order.Remove((ox, oz)); }
+                _map[(ox, oz)] = e; _order.AddLast((ox, oz)); _bytes += sz; Puts++;
+                while (_bytes > CapBytes && _order.First != null)
+                {
+                    var k = _order.First.Value; _order.RemoveFirst();
+                    if (_map.TryGetValue(k, out var ev)) { _bytes -= (long)ev.f.Length * 4; _map.Remove(k); Evictions++; }
+                }
+            }
+        }
+
+        // One-shot: a zone is carved once, so a hit removes the entry.
+        internal static bool TryTake(int ox, int oz, int extLo, int bh, int bw, float[] buf)
+        {
+            Entry? e;
+            lock (_lock)
+            {
+                if (!_map.TryGetValue((ox, oz), out e)) return false;
+                _map.Remove((ox, oz)); _order.Remove((ox, oz)); _bytes -= (long)e.f.Length * 4;
+            }
+            if (e.extLo != extLo || e.bh != bh || e.bw != bw) return false;
+            Array.Copy(e.f, buf, e.f.Length);
+            long h = System.Threading.Interlocked.Increment(ref Hits);
+            if (h % 100 == 1) Plugin.Log.LogInfo($"[PT-nbfield] hits={h} puts={Puts} evictions={Evictions} held={_bytes >> 20}MB");
+            return true;
+        }
+
+        internal static void Clear() { lock (_lock) { _map.Clear(); _order.Clear(); _bytes = 0; } }
+    }
+
     public partial class Plugin
     {
         [ThreadStatic] static CarveBuffers _cb;
@@ -160,7 +213,10 @@ namespace ProceduralTerrain
                 System.Array.Fill(Plugin._dbgSurfH, float.NaN);
             }
             else Plugin._dbgSurfH = null;
-            if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
+            if (heightGrid == null && Plugin._dbgSurfH == null && Plugin._composeDumpSb == null
+                && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf))
+            { }   // EnsureFixpoint already built this exact raw field while checking a neighbour — reuse it
+            else if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
                 FillPhase1(buf, bw, bh, extLo, s, ox, oz, overlap, wg, cw4, nearbyLocs, heightGrid);
             else
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
@@ -900,6 +956,7 @@ namespace ProceduralTerrain
                 FillPhase1(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, cw4, nearby);
             else
                 VanillaFill(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, null);
+            NeighborFieldCache.Put(ox, oz, extLo, bhZ, bwZ, buf);   // pre-blur raw field, for this zone's own carve
             int nbPasses = BlurPassesFor(cw4, anyActive, out var nbProf);
             if (nbPasses > 0)
             {

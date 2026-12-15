@@ -1422,6 +1422,7 @@ namespace ProceduralTerrain
             VanillaHeight.Clear();
             lock (_surfHCache) _surfHCache.Clear();
             _zoneFaceCache.Clear();
+            NeighborFieldCache.Clear();
             _locationPositions.Clear();
             _locationsCached = false;
             _noisePool       = null;
@@ -1443,6 +1444,7 @@ namespace ProceduralTerrain
             ClearComposedSurfCache();
             lock (_surfHCache) _surfHCache.Clear();
             _zoneFaceCache.Clear();
+            NeighborFieldCache.Clear();
 
             if (_skinMethod == null || _unskinMethod == null || _hmapField == null)
             {
