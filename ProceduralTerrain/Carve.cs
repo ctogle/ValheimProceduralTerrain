@@ -586,8 +586,9 @@ namespace ProceduralTerrain
             }
             _phSparse = System.Diagnostics.Stopwatch.GetTimestamp();
             double _pms(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            if (_pms(_ph0, _phSparse) > 5.0)
-                Log.LogDebug($"[PT-phases] ({ox},{oz}) setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
+            double _ptot = _pms(_ph0, _phSparse);
+            if (_ptot > 5.0)
+                (_ptot > 2000.0 ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
 
             if (_dumpZonesRemaining > 0)
             {

@@ -287,7 +287,7 @@ namespace ProceduralTerrain
                     }
                     lock (_lock) _persisted.Add(z);   // mark done even if unmodified → don't re-enqueue
                 }
-                catch (Exception e) { Plugin.Log.LogWarning($"[PT-rolling] carve ({z.ox},{z.oz}) failed: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { Plugin.Log.LogWarning($"[PT-rolling] carve ({z.ox},{z.oz}) failed: {e}"); }
                 finally { _active.TryRemove(tid, out _); }
                 FlushCarved(force: false);
             }
