@@ -2510,6 +2510,57 @@ namespace ProceduralTerrain
                     catch (Exception e) { sw.Stop(); Log.LogError($"[PT-carvezone] zone ({ox},{oz}) threw after {sw.ElapsedMilliseconds}ms: {e.GetType().Name}: {e.Message}\n{e.StackTrace}"); }
                 });
             });
+            new Terminal.ConsoleCommand("pt_rangediff", "pt_rangediff [radius_m=200] — for loaded zones near you, carve each twice at the same resolution: on the OLD live range (PT bounds ∪ Voxheim scan) and on PT's canonical range. Logs voxels that flip solid↔air = artifacts the range mismatch caused.", args =>
+            {
+                var pl = Player.m_localPlayer; var wg = WorldGenerator.instance;
+                if (pl == null || wg == null || _scale == null) { args.Context?.AddString("[PT] no player/worldgen yet."); return; }
+                float rad = args.Length > 1 && float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float rr) ? rr : 200f;
+                float s = _scale.Value; var pp = pl.transform.position;
+                int zones = 0, widened = 0, flipZones = 0; long flipsTot = 0;
+                foreach (var kv in _voxScan.ToArray())
+                {
+                    int ox = kv.Key.Item1, oz = kv.Key.Item2;
+                    float cx = (ox + 32) * s, cz = (oz + 32) * s;
+                    if ((cx - pp.x) * (cx - pp.x) + (cz - pp.z) * (cz - pp.z) > rad * rad) continue;
+                    var (ptLo, ptHi) = ComputeYBoundsPublic(ox, oz, 64, s, wg);
+                    int uLo = Math.Min(ptLo, kv.Value.lo), uHi = Math.Max(ptHi, kv.Value.hi);
+                    zones++;
+                    if (uLo == ptLo && uHi == ptHi) continue;   // Voxheim's scan inside PT's range → old path was identical
+                    widened++;
+                    string key = $"{ox},{oz}";
+                    _sdfCache.TryGetValue(key, out var saved);
+                    ZoneField A = null, B = null;
+                    try
+                    {
+                        _forceFreshCarve = true;
+                        _forceRangeOverride = true;  Carve(null, ox, oz, 64, uLo, uHi, s); _sdfCache.TryGetValue(key, out A);
+                        _forceRangeOverride = false; Carve(null, ox, oz, 64, ptLo, ptHi, s); _sdfCache.TryGetValue(key, out B);
+                    }
+                    finally { _forceFreshCarve = false; _forceRangeOverride = false; if (saved != null) _sdfCache[key] = saved; else _sdfCache.TryRemove(key, out _); }
+                    if (A == null || B == null) continue;
+                    // value with the serve continuation: below range = solid, above = air, inside range off the run = air (no floor rule)
+                    sbyte V(ZoneField f, int col, int wy)
+                    {
+                        int cy = wy - f.extLo;
+                        if (cy < 0) return -127; if (cy >= f.bh) return 127;
+                        int st = f.colStart[col], ln = f.colLen[col];
+                        return (ln > 0 && cy >= st && cy < st + ln) ? f.band[f.colOff[col] + cy - st] : (sbyte)127;
+                    }
+                    int lo = Math.Min(A.extLo, B.extLo), hi = Math.Max(A.extLo + A.bh, B.extLo + B.bh);
+                    int flips = 0, cols = 0, yMin = int.MaxValue, yMax = int.MinValue;
+                    for (int col = 0; col < 64 * 64; col++)
+                    {
+                        bool any = false;
+                        for (int wy = lo; wy < hi; wy++)
+                            if ((V(A, col, wy) < 0) != (V(B, col, wy) < 0)) { flips++; any = true; if (wy < yMin) yMin = wy; if (wy > yMax) yMax = wy; }
+                        if (any) cols++;
+                    }
+                    if (flips > 0) { flipZones++; flipsTot += flips; }
+                    Log.LogInfo($"[PT-rangediff] zone({ox},{oz}) pt=[{ptLo},{ptHi}] vox=[{kv.Value.lo},{kv.Value.hi}] extA=[{A.extLo},{A.extLo + A.bh - 1}] extB=[{B.extLo},{B.extLo + B.bh - 1}] flips={flips} cols={cols}" + (flips > 0 ? $" y=[{yMin},{yMax}] (world {yMin * s:F0}..{yMax * s:F0}m)" : ""));
+                }
+                string msg = $"[PT-rangediff] {zones} zone(s) within {rad:F0}m; {widened} had Voxheim's scan outside PT's range; {flipZones} of those changed solid/air ({flipsTot} voxels). Details in the log.";
+                Log.LogInfo(msg); args.Context?.AddString(msg);
+            });
             new Terminal.ConsoleCommand("pt_download", "pt_download — pull the server's bake for this world and merge it into your local bake (opt-in; the transfer is slow for big bakes). No-op on the host/server. Rolling bake fills the rest as you roam.", args =>
             {
                 if (ZNet.instance == null) { args.Context?.AddString("[ProceduralTerrain] not connected."); return; }

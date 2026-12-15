@@ -135,7 +135,7 @@ namespace ProceduralTerrain
             // FillPhase1). Serve straight from the bake using its OWN baked extent, before any of that runs.
             // This is what makes a baked world cheap per zone (previously BakeBlendedProfiles ~60ms/zone ran
             // even for baked zones because it sat above the old early-return).
-            if (Plugin._composeDumpSb == null   // pt_composedump: force a fresh FillPhase1 carve instead of serving the bake
+            if (Plugin._composeDumpSb == null && !_forceFreshCarve   // pt_composedump / pt_rangediff: force a fresh FillPhase1 carve instead of serving the bake
                 && (!_parallelBakeActive || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
                 && TryGetBakeZone(ox, oz, out var bakedE) && bakedE.bw == bwEarly)
             {
@@ -172,11 +172,18 @@ namespace ProceduralTerrain
             var centerBiome = wg?.GetBiome(zoneX, zoneZ) ?? Heightmap.Biome.None;
             Log.LogDebug($"[ProceduralTerrain] zone ({ox},{oz}) biome={centerBiome} pipeline={_pipeline.Length} modes blur={centerProf.blur_passes:F1} floorDepth={centerProf.floorDepth:F1}");
 
+            // CANONICAL Y RANGE: the field is always built on PT's own bounds (ComputeYBounds), whatever range the
+            // caller asked for. Island removal (anchored to the buffer's bottom layer), pocket removal (open = reaches
+            // top/sides) and neighbour percolation all depend on the buffer extent, so a different range can give a
+            // different keep/fill answer for the same zone. One range per zone → live == bake == prefetch == neighbour
+            // field, and NeighborFieldCache entries match on every path. _forceRangeOverride: pt_rangediff only.
+            if (wg != null && !_forceRangeOverride) { var (cLo, cHi) = ComputeYBounds(ox, oz, width, s, wg); yLo = cLo; yHi = cHi; }
+
             var nearbyLocs = NearbyLocs(ox, oz, width, s);
 
             ComputeMargins(cw4Early, s, knownVanilla, out int loMargin, out int hiMargin);
 
-            int extLo   = yLo - loMargin, extHi = yHi + hiMargin;
+            int extLo   = AlignDownY(yLo - loMargin), extHi = yHi + hiMargin;   // world-aligned coarse-Y lattice (see AlignDownY)
             int bw      = width + 2 * overlap;
             int bh      = extHi - extLo + 1;
             int bufSize = bw * bh * bw;
@@ -696,7 +703,16 @@ namespace ProceduralTerrain
             return ((int)Math.Floor(minH) - 2, (int)Math.Ceiling(maxH) + 2);
         }
 
-        static int _lastFixpointHops = 0;
+        // The coarse-Y running field samples levels at cy = 0, cvY, 2cvY… measured from the buffer bottom (extLo).
+        // Unaligned, two buffers with different extLo (live vs bake, or two neighbouring zones) sample DIFFERENT
+        // world-Y lattices → the interpolated surface lands up to a voxel apart (measured: pt_rangediff, whole
+        // surface layers flipping at coarseY=4) → steps at zone seams. Snapping extLo to a multiple of CellVoxY
+        // puts every buffer on the same world lattice. No-op at coarseY=1 (full-res bake).
+        static int AlignDownY(int y) { int c = CellVoxY; int r = ((y % c) + c) % c; return y - r; }
+        [ThreadStatic] static int _lastFixpointHops;
+        [ThreadStatic] internal static bool _forceFreshCarve;      // pt_rangediff: skip the bake serve
+        [ThreadStatic] internal static bool _forceRangeOverride;   // pt_rangediff: carve on the caller's range (old live behaviour)
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), (int lo, int hi)> _voxScan = new();   // last Voxheim InitialScan per zone (pt_rangediff)
         [ThreadStatic] static float _mdPeakX, _mdPeakZ;
 
         static readonly (int dx, int dz, int inFace)[] FaceHops = {
@@ -939,7 +955,7 @@ namespace ProceduralTerrain
             if (wg != null && !knownVanilla) BakeBlendedProfiles(cw4, ox, oz, overlap, s, wg);
             ComputeMargins(cw4, s, knownVanilla, out int loMargin, out int hiMargin);
 
-            int extLo  = yLo - loMargin;
+            int extLo  = AlignDownY(yLo - loMargin);
             int extHi  = yHi + hiMargin;
             int bhZ    = extHi - extLo + 1;
             int bufSz  = bwZ * bhZ * bwZ;

@@ -240,6 +240,7 @@ namespace ProceduralTerrain
     {
         public string Id       => "com.ctogle.procedural_terrain";
         public string Revision => "1";
+        static int _floorGapN;
 
         public void Generate(Voxheim.Core.VoxelBaselineContext context, Voxheim.Core.VoxelBaselineBuilder builder)
         {
@@ -248,6 +249,7 @@ namespace ProceduralTerrain
             int width = context.Width;
 
             string zoneKey = $"{ox},{oz}";
+            Plugin._voxScan[(ox, oz)] = (context.InitialScanLo, context.InitialScanHi);   // pt_rangediff
             Plugin.EnsureBakeLoaded();
             bool haveCache = Plugin._sdfCache.TryGetValue(zoneKey, out var c);
             // GC correlation: did serving this zone trigger a collection? (gen0 = churn, gen2 = big pause)
@@ -273,10 +275,15 @@ namespace ProceduralTerrain
                     // no caldera here, under-size the extent, then clip once the column loop carves the caldera.
                     Plugin.BuildLocationCache();
                     var (ptLo, ptHi) = Plugin.ComputeYBoundsPublic(ox, oz, width, context.Heights.Scale, wgb);
-                    scanLo = System.Math.Min(scanLo, ptLo);
-                    scanHi = System.Math.Max(scanHi, ptHi);
+                    // No union with Voxheim's scan any more: Carve builds the field on PT's canonical range (same as
+                    // the bake). Outside it the bake/serve continuation applies (solid below, air above).
+                    scanLo = ptLo; scanHi = ptHi;
                 }
-                try { Plugin.Carve(context.Heights, ox, oz, width, scanLo, scanHi, context.Heights.Scale, context.Heights, context.Floor.Y); }
+                // heightGrid = null: base ground = GroundHeight (vanilla base, procedural) — the SAME as the bake. Passing
+                // context.Heights (= m_heights: base + TerrainModifiers + sometimes PT's own surface write, depending on
+                // whether vanilla Regenerate ran since) made live ≠ baked and could stack isoform on PT's own surface.
+                // Modifier pads are handled by the groundwork overlay below, on both paths.
+                try { Plugin.Carve(null, ox, oz, width, scanLo, scanHi, context.Heights.Scale, null, context.Floor.Y); }
                 catch (Exception e) { Plugin.Log.LogError($"[PT] Carve ({ox},{oz}): {e.Message}"); return; }
                 carveMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tc0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 if (carveMs > 3.0) Plugin.Log.LogDebug($"[PT-load] Carve ({ox},{oz}) = {carveMs:F2}ms (live/unbaked)");
@@ -297,6 +304,8 @@ namespace ProceduralTerrain
 
             builder.SetFloor(context.Floor);
             builder.IncludeY(c.extLo, c.extLo + c.bh - 1);
+            if (context.Floor.Y < c.extLo && System.Threading.Interlocked.Increment(ref _floorGapN) <= 20)
+                Plugin.Log.LogWarning($"[PT-floorgap] zone({ox},{oz}) voxheimFloor={context.Floor.Y} < carveExtLo={c.extLo}: [{context.Floor.Y},{c.extLo}) is outside PT's field (served as Voxheim default = air)");
             if (c.extLo + c.bh - 1 > context.InitialScanHi + 5)
                 Plugin.Log.LogWarning($"[PT-bounds] zone({ox},{oz}) voxScan=[{context.InitialScanLo},{context.InitialScanHi}] carveExt=[{c.extLo},{c.extLo + c.bh - 1}] bh={c.bh} — widened above voxScan");
 
