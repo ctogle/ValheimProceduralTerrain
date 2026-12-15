@@ -437,14 +437,26 @@ namespace ProceduralTerrain
             // Base reference = the SAME Heightmap's pre-modifier heights (m_buildData.m_baseHeights). Voxheim already
             // built it; PT's m_heights surface-write never touches m_buildData, so it stays pure vanilla base. Free —
             // no RequestTerrainSync. Fall back to a sync build only if the heightmap/build-data isn't ready yet.
-            List<float> baseHeights = null;
-            var hmap = Heightmap.FindHeightmap(center);
-            if (hmap != null && hmap.m_width == width)
+            // Off-thread-safe source first: BaseHeightsCache is filled by a postfix on vanilla Heightmap.Generate
+            // (main thread), so Generate needn't touch Unity here. FindHeightmap is kept ONLY as a main-thread
+            // fallback; off the main thread a miss goes straight to RequestTerrainSync.
+            IList<float> baseHeights = null;
+            if (BaseHeightsCache.TryGet(context.CenterX, context.CenterZ, (width + 1) * (width + 1), out var cachedBase))
+            { baseHeights = cachedBase; BaseHeightsCache.Hits++; }
+            else if (System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
             {
-                _hmBuildDataField ??= typeof(Heightmap).GetField("m_buildData", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                if (_hmBuildDataField?.GetValue(hmap) is HeightmapBuilder.HMBuildData bdLocal && bdLocal.m_baseHeights != null)
-                    baseHeights = bdLocal.m_baseHeights;
+                BaseHeightsCache.Misses++;
+                var hmap = Heightmap.FindHeightmap(center);
+                if (hmap != null && hmap.m_width == width)
+                {
+                    _hmBuildDataField ??= typeof(Heightmap).GetField("m_buildData", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (_hmBuildDataField?.GetValue(hmap) is HeightmapBuilder.HMBuildData bdLocal && bdLocal.m_baseHeights != null)
+                        baseHeights = bdLocal.m_baseHeights;
+                }
             }
+            else BaseHeightsCache.Misses++;
+            if ((BaseHeightsCache.Hits + BaseHeightsCache.Misses) % 100 == 1)
+                Plugin.Log.LogInfo($"[PT-basecache] hits={BaseHeightsCache.Hits} misses={BaseHeightsCache.Misses} size={BaseHeightsCache.Count}");
             if (baseHeights == null)
             {
                 var hmb = HeightmapBuilder.instance; var wg = WorldGenerator.instance;
@@ -455,7 +467,7 @@ namespace ProceduralTerrain
                 if (bd == null || bd.m_baseHeights == null) return null;
                 baseHeights = bd.m_baseHeights;
             }
-            var van = new Voxheim.Core.HeightGrid(width, scale, baseHeights.ToArray());   // pure vanilla base
+            var van = new Voxheim.Core.HeightGrid(width, scale, System.Linq.Enumerable.ToArray(baseHeights));   // pure vanilla base
             var gw  = context.Heights;                                                         // mod-applied surface
             int diffs = 0;
             for (int ci = 0; ci < width; ci++)
@@ -469,6 +481,50 @@ namespace ProceduralTerrain
             return gw;
         }
 
+    }
+
+    // Vanilla base heights per heightmap, captured on the main thread so Generate can read them from any thread
+    // (Voxheim's client VoxelBaselineContext has HeadlessBaseline=null, so the context can't supply them).
+    // Base heights are a pure function of WorldGenerator + center → never stale; entries drop on Heightmap.OnDestroy.
+    // Key = rounded world center XZ (Voxheim's context CenterX/Z = the same heightmap transform position).
+    internal static class BaseHeightsCache
+    {
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), float[]> _map = new();
+        internal static int Hits, Misses;
+        internal static int Count => _map.Count;
+        static (int, int) Key(float x, float z) => (Mathf.RoundToInt(x), Mathf.RoundToInt(z));
+
+        internal static bool TryGet(float x, float z, int expectLen, out float[] heights)
+            => _map.TryGetValue(Key(x, z), out heights) && heights.Length == expectLen;
+
+        static FieldInfo _bd, _lod;
+
+        [HarmonyPatch(typeof(Heightmap), "Generate")]
+        static class GeneratePatch
+        {
+            static void Postfix(Heightmap __instance, bool __result)
+            {
+                if (!__result) return;
+                _lod ??= AccessTools.Field(typeof(Heightmap), "m_isDistantLod");
+                if (_lod != null && (bool)_lod.GetValue(__instance)) return;   // distant-LOD tiles aren't voxel zones
+                _bd ??= AccessTools.Field(typeof(Heightmap), "m_buildData");
+                if (_bd?.GetValue(__instance) is HeightmapBuilder.HMBuildData bd && bd.m_baseHeights != null)
+                {
+                    var p = __instance.transform.position;
+                    _map[Key(p.x, p.z)] = bd.m_baseHeights.ToArray();
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(Heightmap), "OnDestroy")]
+        static class DestroyPatch
+        {
+            static void Prefix(Heightmap __instance)
+            {
+                var p = __instance.transform.position;
+                _map.TryRemove(Key(p.x, p.z), out _);
+            }
+        }
     }
 
 } // namespace ProceduralTerrain
