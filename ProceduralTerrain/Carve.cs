@@ -20,6 +20,7 @@ namespace ProceduralTerrain
         public float[]? bufA, bufB, bufC;
         // ComputeZoneFaceCache working buffer (kept separate to avoid clobbering Carve's buf)
         public float[]? precomputeBuf;
+        public float[]? precomputeTmp, precomputeOrig;   // ComputeZoneFaceCache blur scratch
         // BakeSdfSetup 2D coarse param grids [cw4 × cw4]
         public float[]? bk2dTgX, bk2dTgZ, bk2dBlurH, bk2dGradMag;
         public float[]? bk2dFlD, bk2dFlFade, bk2dFlLevel;
@@ -102,20 +103,7 @@ namespace ProceduralTerrain
             // Cheap pre-check: if no modified biome is within blend-reach of this zone, it's pure vanilla —
             // skip the supersampled blend AND all mode machinery, carve straight from the heightmap (VanillaFill).
             // Sample center + 4 corners expanded by the blend radius (so border zones still take the full path).
-            bool knownVanilla = false;
-            if (wg != null && _modifiedBiomes.Count > 0)
-            {
-                float m = width * s * 0.5f + _biomeBlendRadius + _coastFade;
-                knownVanilla = !_modifiedBiomes.Contains(wg.GetBiome(zoneX, zoneZ))
-                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX - m, zoneZ - m))
-                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX + m, zoneZ - m))
-                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX - m, zoneZ + m))
-                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX + m, zoneZ + m));
-            }
-            else if (_modifiedBiomes.Count == 0)
-            {
-                knownVanilla = true;   // no biome has active modes at all (e.g. floor-test config)
-            }
+            bool knownVanilla = IsKnownVanilla(ox, oz, width, s, wg);
 
             long _tbbp = System.Diagnostics.Stopwatch.GetTimestamp();
             if (wg != null && !knownVanilla) BakeBlendedProfiles(cw4Early, ox, oz, overlap, s, wg);
@@ -131,30 +119,9 @@ namespace ProceduralTerrain
             var centerBiome = wg?.GetBiome(zoneX, zoneZ) ?? Heightmap.Biome.None;
             Log.LogDebug($"[ProceduralTerrain] zone ({ox},{oz}) biome={centerBiome} pipeline={_pipeline.Length} modes blur={centerProf.blur_passes:F1} floorDepth={centerProf.floorDepth:F1}");
 
-            float searchR = width * s * 0.5f + 200f + LocFadeR;
-            var nearbyLocs = new List<(Vector2 pos, float extR)>();
-            foreach (var loc in _locationPositions)
-            {
-                float dx = loc.pos.x - zoneX, dz = loc.pos.y - zoneZ;
-                float locSearchR = Mathf.Max(loc.extR, LocProtectR) + LocFade(loc.extR);
-                if (dx * dx + dz * dz < (searchR + locSearchR) * (searchR + locSearchR))
-                    nearbyLocs.Add((loc.pos, LocProtectRadius(loc.pos, loc.extR)));
-            }
+            var nearbyLocs = NearbyLocs(ox, oz, width, s);
 
-            int hiMargin = 24, loMargin = 24;
-            if (!knownVanilla)   // vanilla zones: _blendedProfs is stale (blend skipped) → default margins
-            {
-                float maxExtM = 0f, maxFloor = 0f;
-                // Floor + extendUp margins from blended profile-level params (per-zone, per-biome)
-                for (int i = 0; i < cw4Early * cw4Early && _blendedProfs != null && i < _blendedProfs.Length; i++)
-                {
-                    if (_blendedProfs[i].floorDepth > maxFloor) maxFloor = _blendedProfs[i].floorDepth;
-                    if (_blendedProfs[i].extendUp  > maxExtM)  maxExtM  = _blendedProfs[i].extendUp;
-                }
-                if (maxExtM  > 0f) hiMargin = Mathf.Max(24, (int)Mathf.Ceil(maxExtM  / s) + 8);
-                if (maxFloor > 0f) loMargin = Mathf.Max(24, (int)Mathf.Ceil(maxFloor / s) + 4);
-                if (_fieldDepthLo > 0f) loMargin = Mathf.Max(loMargin, (int)Mathf.Ceil(_fieldDepthLo / s));   // deepen field for deep tunnels
-            }
+            ComputeMargins(cw4Early, s, knownVanilla, out int loMargin, out int hiMargin);
 
             int extLo   = yLo - loMargin, extHi = yHi + hiMargin;
             int bw      = width + 2 * overlap;
@@ -185,15 +152,7 @@ namespace ProceduralTerrain
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
 
-            anyPipelineActive = !knownVanilla && _pipeline.Length > 0 && _cb.bkModeParams != null &&
-                _pipeline.Any(m => _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
-            // A zone whose only active modes are HEIGHTMAP modes (caldera/dunes — no 3D SDF to carve) needs no coarse
-            // SDF field: with the canvas on, GroundHeight already carries the composed surface, so VanillaFill emits it
-            // per-column at FULL RES (same cost as vanilla terrain) — no coarse-XZ terracing/faceting. The coarse
-            // FillPhase1 path is only needed when a real 3D SDF mode is active (or canvas off, where the heightmap isn't
-            // folded into GroundHeight and must be composed inside the coarse path).
-            bool any3dActive = anyPipelineActive &&
-                _pipeline.Any(m => !(m is HeightmapMode) && _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
+            ModeActivity(knownVanilla, out anyPipelineActive, out bool any3dActive);
             // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
             if (Plugin._bakeCheckRemaining > 0)
             {
@@ -207,91 +166,9 @@ namespace ProceduralTerrain
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
             _phFill = System.Diagnostics.Stopwatch.GetTimestamp();
 
-            CaveProfile blurProf = centerProf;
-            if (_blendedProfs != null)
-            {
-                int cCx = cw4 / 2, cCz = cw4 / 2;
-                blurProf = _blendedProfs[cCx * cw4 + cCz];
-            }
-            int blurPasses = anyPipelineActive
-                ? Mathf.Max(Mathf.CeilToInt(blurProf.blur_passes), _transitionBlurPasses)
-                : 0;
+            int blurPasses = BlurPassesFor(cw4, anyPipelineActive, out var blurProf);
 
-            const float taubinLambda = 0.5f;
-            const float taubinMu    = -0.53f;
-            int   pbSz = bw * bh * bw;
-
-            void TaubinStep(float weight)
-            {
-                if (blurProf.perona_k > 0f)
-                {
-                    float invK2 = 1f / (blurProf.perona_k * blurProf.perona_k);
-                    float lam   = blurProf.perona_lambda;
-                    for (int cx = 0; cx < bw; cx++)
-                    for (int cy = 0; cy < bh; cy++)
-                    for (int cz = 0; cz < bw; cz++)
-                    {
-                        int   i    = (cx * bh + cy) * bw + cz;
-                        float v    = buf[i], flux = 0f;
-                        if (cx > 0)    { float d = buf[((cx-1)*bh+cy)*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        if (cx < bw-1) { float d = buf[((cx+1)*bh+cy)*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        if (cy > 0)    { float d = buf[(cx*bh+(cy-1))*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        if (cy < bh-1) { float d = buf[(cx*bh+(cy+1))*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        if (cz > 0)    { float d = buf[(cx*bh+cy)*bw+(cz-1)] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        if (cz < bw-1) { float d = buf[(cx*bh+cy)*bw+(cz+1)] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
-                        tmp[i] = v + lam * flux;
-                    }
-                }
-                else
-                {
-                    for (int cx = 0; cx < bw; cx++)
-                    {
-                        bool full = cx >= 2 && cx <= bw - 3;
-                        for (int cy = 0; cy < bh; cy++)
-                        for (int cz = 0; cz < bw; cz++)
-                        {
-                            int i = (cx * bh + cy) * bw + cz;
-                            tmp[i] = full
-                                ? buf[((cx-2)*bh+cy)*bw+cz]*0.0625f + buf[((cx-1)*bh+cy)*bw+cz]*0.25f
-                                  + buf[i]*0.375f
-                                  + buf[((cx+1)*bh+cy)*bw+cz]*0.25f + buf[((cx+2)*bh+cy)*bw+cz]*0.0625f
-                                : buf[i];
-                        }
-                    }
-                    for (int cx = 0; cx < bw; cx++)
-                    for (int cy = 0; cy < bh; cy++)
-                    for (int cz = 0; cz < bw; cz++)
-                    {
-                        int i = (cx * bh + cy) * bw + cz;
-                        buf[i] = (cz >= 2 && cz <= bw - 3)
-                            ? tmp[(cx*bh+cy)*bw+(cz-2)]*0.0625f + tmp[(cx*bh+cy)*bw+(cz-1)]*0.25f
-                              + tmp[i]*0.375f
-                              + tmp[(cx*bh+cy)*bw+(cz+1)]*0.25f + tmp[(cx*bh+cy)*bw+(cz+2)]*0.0625f
-                            : tmp[i];
-                    }
-                    for (int cx = 0; cx < bw; cx++)
-                    for (int cy = 0; cy < bh; cy++)
-                    for (int cz = 0; cz < bw; cz++)
-                    {
-                        int i = (cx * bh + cy) * bw + cz;
-                        tmp[i] = (cy >= 2 && cy <= bh - 3)
-                            ? buf[(cx*bh+(cy-2))*bw+cz]*0.0625f + buf[(cx*bh+(cy-1))*bw+cz]*0.25f
-                              + buf[i]*0.375f
-                              + buf[(cx*bh+(cy+1))*bw+cz]*0.25f + buf[(cx*bh+(cy+2))*bw+cz]*0.0625f
-                            : buf[i];
-                    }
-                }
-                for (int i = 0; i < pbSz; i++)
-                    buf[i] = orig[i] + weight * (tmp[i] - orig[i]);
-            }
-
-            for (int pass = 0; pass < blurPasses; pass++)
-            {
-                Array.Copy(buf, orig, pbSz);
-                TaubinStep(taubinLambda);
-                Array.Copy(buf, orig, pbSz);
-                TaubinStep(taubinMu);
-            }
+            BlurField(buf, tmp, orig, bw, bh, blurPasses, blurProf);
             _phBlur = System.Diagnostics.Stopwatch.GetTimestamp();
 
             if (_islandRemoval && anyPipelineActive) {   // vanilla heightfield has no floating solid → skip the flood
@@ -833,6 +710,164 @@ namespace ProceduralTerrain
             }
         }
 
+        // ── Raw-field steps shared by Carve and ComputeZoneFaceCache (one definition → the two can't drift) ──
+
+        static bool IsKnownVanilla(int ox, int oz, int width, float s, WorldGenerator? wg)
+        {
+            float zoneX = (ox + width * 0.5f) * s;
+            float zoneZ = (oz + width * 0.5f) * s;
+            bool knownVanilla = false;
+            if (wg != null && _modifiedBiomes.Count > 0)
+            {
+                float m = width * s * 0.5f + _biomeBlendRadius + _coastFade;
+                knownVanilla = !_modifiedBiomes.Contains(wg.GetBiome(zoneX, zoneZ))
+                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX - m, zoneZ - m))
+                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX + m, zoneZ - m))
+                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX - m, zoneZ + m))
+                    && !_modifiedBiomes.Contains(wg.GetBiome(zoneX + m, zoneZ + m));
+            }
+            else if (_modifiedBiomes.Count == 0)
+            {
+                knownVanilla = true;   // no biome has active modes at all (e.g. floor-test config)
+            }
+            return knownVanilla;
+        }
+
+        static List<(Vector2 pos, float extR)> NearbyLocs(int ox, int oz, int width, float s)
+        {
+            float zoneX = (ox + width * 0.5f) * s;
+            float zoneZ = (oz + width * 0.5f) * s;
+            float searchR = width * s * 0.5f + 200f + LocFadeR;
+            var nearbyLocs = new List<(Vector2 pos, float extR)>();
+            foreach (var loc in _locationPositions)
+            {
+                float dx = loc.pos.x - zoneX, dz = loc.pos.y - zoneZ;
+                float locSearchR = Mathf.Max(loc.extR, LocProtectR) + LocFade(loc.extR);
+                if (dx * dx + dz * dz < (searchR + locSearchR) * (searchR + locSearchR))
+                    nearbyLocs.Add((loc.pos, LocProtectRadius(loc.pos, loc.extR)));
+            }
+            return nearbyLocs;
+        }
+
+        static void ComputeMargins(int cw4, float s, bool knownVanilla, out int loMargin, out int hiMargin)
+        {
+            hiMargin = 24; loMargin = 24;
+            if (!knownVanilla)   // vanilla zones: _blendedProfs is stale (blend skipped) → default margins
+            {
+                float maxExtM = 0f, maxFloor = 0f;
+                // Floor + extendUp margins from blended profile-level params (per-zone, per-biome)
+                for (int i = 0; i < cw4 * cw4 && _blendedProfs != null && i < _blendedProfs.Length; i++)
+                {
+                    if (_blendedProfs[i].floorDepth > maxFloor) maxFloor = _blendedProfs[i].floorDepth;
+                    if (_blendedProfs[i].extendUp  > maxExtM)  maxExtM  = _blendedProfs[i].extendUp;
+                }
+                if (maxExtM  > 0f) hiMargin = Mathf.Max(24, (int)Mathf.Ceil(maxExtM  / s) + 8);
+                if (maxFloor > 0f) loMargin = Mathf.Max(24, (int)Mathf.Ceil(maxFloor / s) + 4);
+                if (_fieldDepthLo > 0f) loMargin = Mathf.Max(loMargin, (int)Mathf.Ceil(_fieldDepthLo / s));   // deepen field for deep tunnels
+            }
+        }
+
+        // Reads _cb.bkModeParams → call AFTER BakeSdfSetup.
+        static void ModeActivity(bool knownVanilla, out bool anyPipelineActive, out bool any3dActive)
+        {
+            anyPipelineActive = !knownVanilla && _pipeline.Length > 0 && _cb.bkModeParams != null &&
+                _pipeline.Any(m => _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
+            // Heightmap-only zones (caldera/dunes) need no coarse SDF: with the canvas on, GroundHeight carries the
+            // composed surface, so VanillaFill emits it at full res. FillPhase1 only when a real 3D SDF mode is active.
+            bool a = anyPipelineActive;
+            any3dActive = a &&
+                _pipeline.Any(m => !(m is HeightmapMode) && _cb.bkModeParams![m.PipelineIndex][0].Any(v => v > 0f));
+        }
+
+        // Center blended profile (or default) + pass count. transitionblurpasses is a floor on every active zone.
+        static int BlurPassesFor(int cw4, bool anyPipelineActive, out CaveProfile blurProf)
+        {
+            blurProf = (_blendedProfs != null && (cw4 / 2) * cw4 + cw4 / 2 < _blendedProfs.Length)
+                ? _blendedProfs[(cw4 / 2) * cw4 + cw4 / 2] : CaveProfile.Default;
+            return anyPipelineActive
+                ? Mathf.Max(Mathf.CeilToInt(blurProf.blur_passes), _transitionBlurPasses)
+                : 0;
+        }
+
+        static void BlurField(float[] buf, float[] tmp, float[] orig, int bw, int bh, int blurPasses, CaveProfile blurProf)
+        {
+            const float taubinLambda = 0.5f;
+            const float taubinMu    = -0.53f;
+            int   pbSz = bw * bh * bw;
+
+            void TaubinStep(float weight)
+            {
+                if (blurProf.perona_k > 0f)
+                {
+                    float invK2 = 1f / (blurProf.perona_k * blurProf.perona_k);
+                    float lam   = blurProf.perona_lambda;
+                    for (int cx = 0; cx < bw; cx++)
+                    for (int cy = 0; cy < bh; cy++)
+                    for (int cz = 0; cz < bw; cz++)
+                    {
+                        int   i    = (cx * bh + cy) * bw + cz;
+                        float v    = buf[i], flux = 0f;
+                        if (cx > 0)    { float d = buf[((cx-1)*bh+cy)*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        if (cx < bw-1) { float d = buf[((cx+1)*bh+cy)*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        if (cy > 0)    { float d = buf[(cx*bh+(cy-1))*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        if (cy < bh-1) { float d = buf[(cx*bh+(cy+1))*bw+cz] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        if (cz > 0)    { float d = buf[(cx*bh+cy)*bw+(cz-1)] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        if (cz < bw-1) { float d = buf[(cx*bh+cy)*bw+(cz+1)] - v; flux += Mathf.Exp(-d*d*invK2) * d; }
+                        tmp[i] = v + lam * flux;
+                    }
+                }
+                else
+                {
+                    for (int cx = 0; cx < bw; cx++)
+                    {
+                        bool full = cx >= 2 && cx <= bw - 3;
+                        for (int cy = 0; cy < bh; cy++)
+                        for (int cz = 0; cz < bw; cz++)
+                        {
+                            int i = (cx * bh + cy) * bw + cz;
+                            tmp[i] = full
+                                ? buf[((cx-2)*bh+cy)*bw+cz]*0.0625f + buf[((cx-1)*bh+cy)*bw+cz]*0.25f
+                                  + buf[i]*0.375f
+                                  + buf[((cx+1)*bh+cy)*bw+cz]*0.25f + buf[((cx+2)*bh+cy)*bw+cz]*0.0625f
+                                : buf[i];
+                        }
+                    }
+                    for (int cx = 0; cx < bw; cx++)
+                    for (int cy = 0; cy < bh; cy++)
+                    for (int cz = 0; cz < bw; cz++)
+                    {
+                        int i = (cx * bh + cy) * bw + cz;
+                        buf[i] = (cz >= 2 && cz <= bw - 3)
+                            ? tmp[(cx*bh+cy)*bw+(cz-2)]*0.0625f + tmp[(cx*bh+cy)*bw+(cz-1)]*0.25f
+                              + tmp[i]*0.375f
+                              + tmp[(cx*bh+cy)*bw+(cz+1)]*0.25f + tmp[(cx*bh+cy)*bw+(cz+2)]*0.0625f
+                            : tmp[i];
+                    }
+                    for (int cx = 0; cx < bw; cx++)
+                    for (int cy = 0; cy < bh; cy++)
+                    for (int cz = 0; cz < bw; cz++)
+                    {
+                        int i = (cx * bh + cy) * bw + cz;
+                        tmp[i] = (cy >= 2 && cy <= bh - 3)
+                            ? buf[(cx*bh+(cy-2))*bw+cz]*0.0625f + buf[(cx*bh+(cy-1))*bw+cz]*0.25f
+                              + buf[i]*0.375f
+                              + buf[(cx*bh+(cy+1))*bw+cz]*0.25f + buf[(cx*bh+(cy+2))*bw+cz]*0.0625f
+                            : buf[i];
+                    }
+                }
+                for (int i = 0; i < pbSz; i++)
+                    buf[i] = orig[i] + weight * (tmp[i] - orig[i]);
+            }
+
+            for (int pass = 0; pass < blurPasses; pass++)
+            {
+                Array.Copy(buf, orig, pbSz);
+                TaubinStep(taubinLambda);
+                Array.Copy(buf, orig, pbSz);
+                TaubinStep(taubinMu);
+            }
+        }
+
         static void ComputeZoneFaceCache(int ox, int oz, int w, int yLo, int yHi)
         {
             int overlap = _overlap;
@@ -842,21 +877,11 @@ namespace ProceduralTerrain
             int bwZ = w + 2 * overlap;
             int cw4 = (bwZ + CellVox - 1) / CellVox + 1;   // +1 far-side guard cell (see cw4Early note)
 
-            if (wg != null) BakeBlendedProfiles(cw4, ox, oz, overlap, s, wg);
-
-            int hiMargin = 24, loMargin = 24;
-            {
-                float maxExtM = 0f, maxFloor = 0f;
-                int nb2 = cw4 * cw4;
-                for (int i = 0; i < nb2 && _blendedProfs != null && i < _blendedProfs.Length; i++)
-                {
-                    if (_blendedProfs[i].floorDepth > maxFloor) maxFloor = _blendedProfs[i].floorDepth;
-                    if (_blendedProfs[i].extendUp  > maxExtM)  maxExtM  = _blendedProfs[i].extendUp;
-                }
-                if (maxExtM  > 0f) hiMargin = Mathf.Max(24, (int)Mathf.Ceil(maxExtM  / s) + 8);
-                if (maxFloor > 0f) loMargin = Mathf.Max(24, (int)Mathf.Ceil(maxFloor / s) + 4);
-                if (_fieldDepthLo > 0f) loMargin = Mathf.Max(loMargin, (int)Mathf.Ceil(_fieldDepthLo / s));   // deepen field for deep tunnels
-            }
+            // SAME raw-field steps as Carve (shared helpers) so this neighbour's face/percol flags describe the field
+            // the zone itself will carve: vanilla pre-check, blend, margins, setup, fill choice, blur.
+            bool knownVanilla = IsKnownVanilla(ox, oz, w, s, wg);
+            if (wg != null && !knownVanilla) BakeBlendedProfiles(cw4, ox, oz, overlap, s, wg);
+            ComputeMargins(cw4, s, knownVanilla, out int loMargin, out int hiMargin);
 
             int extLo  = yLo - loMargin;
             int extHi  = yHi + hiMargin;
@@ -868,19 +893,20 @@ namespace ProceduralTerrain
 
             InitNoise();
 
-            float zoneX   = (ox + w * 0.5f) * s;
-            float zoneZ   = (oz + w * 0.5f) * s;
-            float searchR = w * s * 0.5f + 200f + LocFadeR;
-            var   nearby  = new List<(Vector2 pos, float extR)>();
-            foreach (var loc in _locationPositions)
-            {
-                float dx = loc.pos.x - zoneX, dz = loc.pos.y - zoneZ;
-                float locSearchR = Mathf.Max(loc.extR, LocProtectR) + LocFade(loc.extR);
-                if (dx * dx + dz * dz < (searchR + locSearchR) * (searchR + locSearchR)) nearby.Add((loc.pos, LocProtectRadius(loc.pos, loc.extR)));
-            }
-
+            var nearby = NearbyLocs(ox, oz, w, s);
             BakeSdfSetup(ox, oz, overlap, s, extLo, bhZ, bwZ, cw4, wg, nearby);
-            FillPhase1(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, cw4, nearby);
+            ModeActivity(knownVanilla, out bool anyActive, out bool any3d);
+            if (anyActive && (any3d || !Plugin._canvasInjection))
+                FillPhase1(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, cw4, nearby);
+            else
+                VanillaFill(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, null);
+            int nbPasses = BlurPassesFor(cw4, anyActive, out var nbProf);
+            if (nbPasses > 0)
+            {
+                if (_cb.precomputeTmp  == null || _cb.precomputeTmp.Length  < bufSz) _cb.precomputeTmp  = new float[bufSz];
+                if (_cb.precomputeOrig == null || _cb.precomputeOrig.Length < bufSz) _cb.precomputeOrig = new float[bufSz];
+                BlurField(buf, _cb.precomputeTmp, _cb.precomputeOrig, bwZ, bhZ, nbPasses, nbProf);
+            }
 
             int stX   = bhZ * bwZ;
             int bufSz2 = bwZ * bhZ * bwZ;
