@@ -69,7 +69,7 @@ namespace ProceduralTerrain
         static CorridorGraph? _cache;
         static (float sp, float cl, int nLoc, int posHash) _key;
 
-        public static void Invalidate() { lock (_lock) { _cache = null; _key = default; } }
+        public static void Invalidate() { lock (_lock) { if (_cache != null) Plugin.Log.LogInfo("[PT-corridorgraph] invalidated (corridor cfg key set)"); _cache = null; _key = default; } }
 
         // Build or return the cached global graph for a Steiner spacing + clearance. Returns null if locations aren't
         // ready yet (< 3) or worldgen is unavailable.
@@ -93,7 +93,11 @@ namespace ProceduralTerrain
             lock (_buildLock)
             {
                 lock (_lock) { if (_cache != null && _key.Equals(k)) return _cache; }   // re-check: someone built it while we waited
+                string why; lock (_lock) why = _cache == null ? (_key.Equals(default) ? "first/invalidated" : "cleared") : $"key changed from (steiner={_key.Item1} clr={_key.Item2} n={_key.Item3} posHash={_key.Item4})";
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var g = Build(locs, wg, steinerSpacing, clearance);
+                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Plugin.Log.LogInfo($"[PT-corridorgraph] built #{_graphId} in {ms:F0}ms: steiner={steinerSpacing} clr={clearance} n={locs.Count} posHash={posHash} verts={g.Verts.Length} edges={g.Edges.Length} — {why}\n{(_graphId > 1 ? Environment.StackTrace : "")}");
                 lock (_lock) { _cache = g; _key = k; }
                 return g;
             }
@@ -425,7 +429,7 @@ namespace ProceduralTerrain
             lock (_netLock) { if (_nets.TryGetValue(k, out var hit)) return hit; }
             long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             uint gh = GraphHash(g);
-            int nk = NetKey(gh, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            int nk = NetKey(0u, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
             CorridorNetwork? net = null;
             var blob = Plugin.TryReadNetBlob(nk);
             if (blob != null) net = DeserializeNetwork(blob, gh);

@@ -2943,6 +2943,7 @@ namespace ProceduralTerrain
         internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
         static int _pollFrame;
+        static int _reserveFrame;
         static long _perfLastTs;
         static float _mistSweepT;
         static bool _mistWasHidden;
@@ -3004,6 +3005,9 @@ namespace ProceduralTerrain
             // Rolling bake: arm once a world/bake context is ready, then follow the player. Idempotent arm.
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
+            // Re-skin loaded zones whose full-res bake just landed. Throttled: FindObjectsOfTypeAll is not cheap.
+            if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(2);
+            if (_reserveFrame % 10 == 0) RefreshTerrainModSnapshot(false);   // workers read this copy (LocProtectRadius)
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)
 

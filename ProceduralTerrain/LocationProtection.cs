@@ -82,18 +82,38 @@ namespace ProceduralTerrain
         // terrain modifiers). Ties the fully-damped inner radius to what the location actually edits
         // (level/smooth/paint footprints can extend past m_exteriorRadius), so PT stays out of the
         // whole edited area, not just the nominal exterior circle.
-        static float LocProtectRadius(Vector2 pos, float extR)
+        // Main-thread copy of every TerrainModifier's XZ position + radius. Prefetch/rolling workers carve off the main
+        // thread; calling TerrainModifier.GetAllInstances() there crashed in vanilla's in-place sort ("Failed to
+        // compare two elements") when a modifier was destroyed mid-sort, and read transforms off-thread.
+        static volatile (Vector2 pos, float r)[] _tmSnapshot = Array.Empty<(Vector2, float)>();
+        static int _tmSnapFrame = -1;
+        internal static void RefreshTerrainModSnapshot(bool force)
         {
-            float r = Mathf.Max(extR, LocProtectR);
+            int f = Time.frameCount;
+            if (!force && f == _tmSnapFrame) return;
+            _tmSnapFrame = f;
             var mods = TerrainModifier.GetAllInstances();
+            var arr = new List<(Vector2, float)>(mods.Count);
             for (int i = 0; i < mods.Count; i++)
             {
                 var tm = mods[i];
                 if (tm == null) continue;
                 var p = tm.transform.position;
-                float dx = p.x - pos.x, dz = p.z - pos.y;
+                arr.Add((new Vector2(p.x, p.z), tm.GetRadius()));
+            }
+            _tmSnapshot = arr.ToArray();
+        }
+
+        static float LocProtectRadius(Vector2 pos, float extR)
+        {
+            float r = Mathf.Max(extR, LocProtectR);
+            if (System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThreadId) RefreshTerrainModSnapshot(false);
+            var mods = _tmSnapshot;   // worker threads must not touch TerrainModifier (vanilla sorts it in place; Unity objects)
+            for (int i = 0; i < mods.Length; i++)
+            {
+                var (p, mr) = mods[i];
+                float dx = p.x - pos.x, dz = p.y - pos.y;
                 float d = Mathf.Sqrt(dx * dx + dz * dz);
-                float mr = tm.GetRadius();
                 // only count modifiers belonging to (overlapping) this location's footprint
                 if (d <= r + mr + 4f)
                 {

@@ -3685,8 +3685,13 @@ namespace ProceduralTerrain
             typeof(ZoneSystem).GetMethod("SpawnZone", BindingFlags.NonPublic | BindingFlags.Instance);
         static readonly MethodInfo? _isGen =
             typeof(ZoneSystem).GetMethod("IsZoneGenerated", BindingFlags.NonPublic | BindingFlags.Instance);
-        static readonly Dictionary<(int, int), int> _misses = new();
-        const int MaxMisses = 150;   // ZoneSystem ticks ~10/s → ~15s cap before falling through to vanilla
+        // Per zone: when we first held it back (any state) and when the prefetcher could first actually carve it.
+        // Measured in real time, not retries: during world load the game retries spawn-area zones much faster than
+        // the prefetcher can work (locations not cached yet), so a retry cap ran out at load → ~600-800 zones a
+        // session fell back to vanilla veg/location placement on vanilla heights.
+        static readonly Dictionary<(int, int), (float first, float ready)> _waits = new();
+        const float GiveUpSec  = 20f;    // after the prefetcher became able to carve: a genuinely stalled/failed carve
+        const float BackstopSec = 180f;  // from the first hold, whatever the state: never wedge a zone forever
 
         static bool Prefix(ZoneSystem __instance, Vector2s zoneID, ZoneSystem.SpawnMode mode,
                            out GameObject root, ref bool __result)
@@ -3707,16 +3712,20 @@ namespace ProceduralTerrain
                 return true;
             }
             var key = (zoneID.x, zoneID.y);
-            if (ZonePrefetcher.IsReady(ox, oz)) { _misses.Remove(key); return true; }   // carved → proceed, conform works
+            if (ZonePrefetcher.IsReady(ox, oz)) { _waits.Remove(key); return true; }   // carved → proceed, conform works
 
-            _misses.TryGetValue(key, out int m);
-            if (m >= MaxMisses)                                             // carve stuck/failed → don't wedge the zone
+            float now = Time.realtimeSinceStartup;
+            bool canWork = Plugin._locationsCached && Player.m_localPlayer != null;
+            if (!_waits.TryGetValue(key, out var w)) w = (now, float.NaN);
+            if (canWork && float.IsNaN(w.ready)) w.ready = now;
+            float waited = float.IsNaN(w.ready) ? 0f : now - w.ready;
+            if (waited >= GiveUpSec || now - w.first >= BackstopSec)      // carve stuck/failed → don't wedge the zone
             {
-                Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {m} retries — vanilla placement.");
-                _misses.Remove(key);
+                Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since prefetch could carve) — vanilla placement.");
+                _waits.Remove(key);
                 return true;
             }
-            _misses[key] = m + 1;
+            _waits[key] = w;
             ZonePrefetcher.Request(ox, oz);
             __result = false;                                               // not spawned → ZoneSystem retries next tick
             return false;

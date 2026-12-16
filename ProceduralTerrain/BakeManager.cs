@@ -332,6 +332,7 @@ namespace ProceduralTerrain
             lock (_bakeStreamLock)
             {
                 if (_bakeZoneCache.TryGetValue((ox, oz), out z)) return true;
+                if (_freshServe.TryGetValue((ox, oz), out z)) return true;
                 if (!_bakeIndex.TryGetValue((ox, oz), out var loc)) return false;
                 try
                 {
@@ -969,6 +970,7 @@ namespace ProceduralTerrain
             string path = BakeFilePath(seed, cfg);
             lock (_bakeStreamLock)
             {
+                _netSlotsWritten.Clear();
                 if (File.Exists(path))
                 {
                     EnsureBakeLoaded();   // populate _bakeIndex + _bakeStream (read handle) if not already
@@ -1043,6 +1045,7 @@ namespace ProceduralTerrain
             finally { _rollCapturing = false; _coarseOverrideXZ = 0; _coarseOverrideY = 0; }
             var z = _rollCaptured; _rollCaptured = null;
             if (z == null) return false;
+            _freshCarved[(ox, oz)] = z;   // kept in RAM so the re-skin after flush never reads back what was just written
             blk = SerializeZoneBlockPooled(ox, oz, z, out len);   // pooled buffer; flush returns it to the pool
             return true;
         }
@@ -1070,6 +1073,8 @@ namespace ProceduralTerrain
                     _rollZoneDataEnd = _bakeStream.Position;
                     RollingWriteIndexFooterLocked();
                     if (_bakeIndex != null) foreach (var e in added) _bakeIndex[(e.ox, e.oz)] = (e.off, e.len);
+                    foreach (var e in added)
+                        if (_freshCarved.TryRemove((e.ox, e.oz), out var fz)) { _freshServe[(e.ox, e.oz)] = fz; _reserveQueue.Enqueue((e.ox, e.oz)); }
                 }
             }
             finally   // return every pooled buffer, even on the early-out above → no pool leak
@@ -1085,6 +1090,7 @@ namespace ProceduralTerrain
         // oz = key, so older readers just see one zone they never ask for. Appended through the rolling path.
         internal const int NetSlotOx = int.MinValue;
         internal static Dictionary<int, (long off, int len)>? _bakeNetIndex;
+        static readonly HashSet<int> _netSlotsWritten = new HashSet<int>();
         static readonly List<(int key, byte[] blob)> _pendingNetBlobs = new List<(int, byte[])>();
 
         internal static byte[]? TryReadNetBlob(int key)
@@ -1118,9 +1124,12 @@ namespace ProceduralTerrain
         static void AppendNetLocked(int key, byte[] blob)
         {
             if (_bakeNetIndex == null) _bakeNetIndex = new Dictionary<int, (long off, int len)>();
-            if (_bakeNetIndex.ContainsKey(key)) return;
+            // One block per network slot (slot = the mode's args). A stale one is replaced, at most once per session,
+            // so a graph that keeps changing can't grow the file without bound.
+            if (!_netSlotsWritten.Add(key)) return;
             try
             {
+                if (_bakeNetIndex.Remove(key)) _rollIndex.RemoveAll(e => e.ox == NetSlotOx && e.oz == key);
                 _bakeStream.Seek(_rollZoneDataEnd, SeekOrigin.Begin);
                 long off = _bakeStream.Position;
                 _bakeStream.Write(blob, 0, blob.Length);
@@ -1497,6 +1506,60 @@ namespace ProceduralTerrain
             _warpZ2          = null;
             _hmWarpX         = null;
             _hmWarpZ         = null;
+        }
+
+        // ── Re-skin zones when their bake lands ──────────────────────────────────────────────────────────────
+        // A loaded zone that was live-carved (coarse) stays coarse until it unloads, even after the rolling bake
+        // writes its full-res version. When a flush lands we re-skin those zones in place.
+        // The first attempt (9661995, reverted c0f1c3a) re-read each zone from the file straight after writing it and
+        // got "Corrupted data" on many. This one never reads back: the worker's in-memory zone is pinned in
+        // _freshServe (checked by TryGetBakeZone, under _bakeStreamLock) until the drain hands it to the normal cache.
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), BakeZone> _freshCarved = new();
+        static readonly Dictionary<(int, int), BakeZone> _freshServe = new();
+        internal static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _reserveQueue = new();
+        static int _reserved;
+
+        internal static void DrainReserveQueue(int maxPerCall)
+        {
+            if (_reserveQueue.IsEmpty) return;
+            if (_skinMethod == null || _unskinMethod == null || _hmapField == null || _zoneOriginX == null || _zoneOriginZ == null) return;
+            var voxelZoneType = FindType("Voxheim.Unity.VoxelZone", "Voxheim");
+            if (voxelZoneType == null) return;
+            var map = new Dictionary<(int, int), object>();
+            foreach (var zo in UnityEngine.Resources.FindObjectsOfTypeAll(voxelZoneType))
+            {
+                if (zo is not UnityEngine.Object uo || !uo) continue;
+                map[((int)_zoneOriginX.GetValue(zo)!, (int)_zoneOriginZ.GetValue(zo)!)] = zo;
+            }
+            int done = 0;
+            while (done < maxPerCall && _reserveQueue.TryDequeue(out var k))
+            {
+                BakeZone? fz;
+                lock (_bakeStreamLock)
+                {
+                    _freshServe.TryGetValue(k, out fz);
+                    _freshServe.Remove(k);
+                    if (fz != null && map.ContainsKey(k))
+                    {   // hand to the normal FIFO cache so the async skin over the next frames still finds it in RAM
+                        _bakeZoneCache[k] = fz; _bakeCacheOrder.Enqueue(k);
+                        while (_bakeCacheOrder.Count > _bakeCacheCap) _bakeZoneCache.Remove(_bakeCacheOrder.Dequeue());
+                    }
+                }
+                if (!map.TryGetValue(k, out var zoneObj)) continue;   // not loaded → it serves from the bake when it loads
+                var hmap = _hmapField.GetValue(zoneObj);
+                if (hmap == null) continue;
+                _sdfCache.TryRemove($"{k.Item1},{k.Item2}", out _);  // drop the live coarse carve
+                lock (_surfHCache) _surfHCache.Remove(k);
+                try
+                {
+                    _unskinMethod.Invoke(zoneObj, null);
+                    _skinMethod.Invoke(null, new[] { hmap });
+                    done++;
+                    int n = System.Threading.Interlocked.Increment(ref _reserved);
+                    if (n <= 20 || n % 50 == 0) Log.LogInfo($"[PT-reskin] ({k.Item1},{k.Item2}) re-skinned from fresh bake (#{n}, queue {_reserveQueue.Count})");
+                }
+                catch (Exception e) { Log.LogWarning($"[PT-reskin] ({k.Item1},{k.Item2}): {(e.InnerException ?? e).Message}"); }
+            }
         }
 
         static void RecarveAll()
