@@ -31,6 +31,7 @@ namespace ProceduralTerrain
 
             readonly Dictionary<(int, int), List<int>> _grid = new Dictionary<(int, int), List<int>>();
             readonly float _cell;
+            public float Cell => _cell;
 
             public CorridorGraph(Vector2[] verts, float[] vertClearance, CEdge[] edges, int[][] adj, float cell, float steinerSpacing, float clearance)
             {
@@ -95,12 +96,76 @@ namespace ProceduralTerrain
                 lock (_lock) { if (_cache != null && _key.Equals(k)) return _cache; }   // re-check: someone built it while we waited
                 string why; lock (_lock) why = _cache == null ? (_key.Equals(default) ? "first/invalidated" : "cleared") : $"key changed from (steiner={_key.Item1} clr={_key.Item2} n={_key.Item3} posHash={_key.Item4})";
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                var g = Build(locs, wg, steinerSpacing, clearance);
+                uint inHash = GraphInputHash(locs, steinerSpacing, clearance);
+                int slot = GraphSlot(steinerSpacing, clearance);
+                CorridorGraph? g = null;
+                var gblob = Plugin.TryReadNetBlob(slot);
+                if (gblob != null) g = DeserializeGraph(gblob, inHash);
+                string src = "built";
+                if (g != null) { _graphId++; src = "loaded from bake"; }
+                else
+                {
+                    g = Build(locs, wg, steinerSpacing, clearance);
+                    if (gblob != null) why += " [bake copy rejected]";
+                    try { Plugin.SaveNetBlob(slot, SerializeGraph(g, inHash)); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridorgraph] serialize failed: {e}"); }
+                }
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Plugin.Log.LogInfo($"[PT-corridorgraph] built #{_graphId} in {ms:F0}ms: steiner={steinerSpacing} clr={clearance} n={locs.Count} posHash={posHash} verts={g.Verts.Length} edges={g.Edges.Length} — {why}\n{(_graphId > 1 ? Environment.StackTrace : "")}");
+                Plugin.Log.LogInfo($"[PT-corridorgraph] {src} #{_graphId} in {ms:F0}ms: steiner={steinerSpacing} clr={clearance} n={locs.Count} posHash={posHash} verts={g.Verts.Length} edges={g.Edges.Length} — {why}\n{(_graphId > 1 ? Environment.StackTrace : "")}");
                 lock (_lock) { _cache = g; _key = k; }
                 return g;
             }
+        }
+
+        // ---- graph persistence (same bake index space as the networks; see Plugin.SaveNetBlob) ----
+        const uint GraphMagic = 0x52474350u;   // "PCGR"
+        // Everything Build reads: every location (pos + radius), the protect-radius floor, steiner, clearance.
+        static uint GraphInputHash(List<(Vector2 pos, float extR)> locs, float steiner, float clearance)
+        {
+            uint h = Fnv(2166136261u, (uint)locs.Count);
+            for (int i = 0; i < locs.Count; i++) { h = Fnv(h, Fb(locs[i].pos.x)); h = Fnv(h, Fb(locs[i].pos.y)); h = Fnv(h, Fb(locs[i].extR)); }
+            h = Fnv(h, Fb(Plugin.LocProtectR)); h = Fnv(h, Fb(steiner)); h = Fnv(h, Fb(clearance)); h = Fnv(h, 1u /* format */);
+            return h;
+        }
+        static int GraphSlot(float steiner, float clearance) => (int)Fnv(Fnv(Fnv(2166136261u, GraphMagic), Fb(steiner)), Fb(clearance));
+        static byte[] SerializeGraph(CorridorGraph g, uint inHash)
+        {
+            using var ms = new System.IO.MemoryStream();
+            using var bw = new System.IO.BinaryWriter(ms);
+            bw.Write(GraphMagic); bw.Write((ushort)1); bw.Write(inHash);
+            bw.Write(g.Cell); bw.Write(g.SteinerSpacing); bw.Write(g.Clearance);
+            bw.Write(g.Verts.Length);
+            for (int i = 0; i < g.Verts.Length; i++) { bw.Write(g.Verts[i].x); bw.Write(g.Verts[i].y); bw.Write(g.VertClearance[i]); }
+            bw.Write(g.Edges.Length);
+            foreach (var e in g.Edges) { bw.Write(e.A); bw.Write(e.B); bw.Write(e.Length); bw.Write(e.Clearance); bw.Write((byte)((e.Ocean ? 1 : 0) | (e.Steiner ? 2 : 0))); }
+            bw.Flush();
+            return ms.ToArray();
+        }
+        static CorridorGraph? DeserializeGraph(byte[] b, uint inHash)
+        {
+            try
+            {
+                using var br = new System.IO.BinaryReader(new System.IO.MemoryStream(b));
+                if (br.ReadUInt32() != GraphMagic || br.ReadUInt16() != 1 || br.ReadUInt32() != inHash) return null;
+                float cell = br.ReadSingle(), steiner = br.ReadSingle(), clr = br.ReadSingle();
+                int nv = br.ReadInt32();
+                var verts = new Vector2[nv]; var vclr = new float[nv];
+                for (int i = 0; i < nv; i++) { verts[i] = new Vector2(br.ReadSingle(), br.ReadSingle()); vclr[i] = br.ReadSingle(); }
+                int ne = br.ReadInt32();
+                var edges = new CEdge[ne];
+                var adjLists = new List<int>[nv];
+                for (int i = 0; i < ne; i++)
+                {
+                    var e = new CEdge { A = br.ReadInt32(), B = br.ReadInt32(), Length = br.ReadSingle(), Clearance = br.ReadSingle() };
+                    byte f = br.ReadByte(); e.Ocean = (f & 1) != 0; e.Steiner = (f & 2) != 0;
+                    edges[i] = e;
+                    (adjLists[e.A] ??= new List<int>()).Add(i);   // same order Build uses
+                    (adjLists[e.B] ??= new List<int>()).Add(i);
+                }
+                var adj = new int[nv][];
+                for (int i = 0; i < nv; i++) adj[i] = adjLists[i]?.ToArray() ?? Array.Empty<int>();
+                return new CorridorGraph(verts, vclr, edges, adj, cell, steiner, clr);
+            }
+            catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridorgraph] bake copy unreadable: {e.Message}"); return null; }
         }
 
         static CorridorGraph Build(List<(Vector2 pos, float extR)> locs, WorldGenerator wg, float steinerSpacing, float clearance)

@@ -1531,9 +1531,20 @@ namespace ProceduralTerrain
                 if (zo is not UnityEngine.Object uo || !uo) continue;
                 map[((int)_zoneOriginX.GetValue(zo)!, (int)_zoneOriginZ.GetValue(zo)!)] = zo;
             }
-            int done = 0;
-            while (done < maxPerCall && _reserveQueue.TryDequeue(out var k))
+            // Never re-skin the zone the player stands in (or right at its edge): Unskin restores the vanilla collider
+            // and the new skin completes over the next frames, so the player drops through in between. Defer it.
+            var pl = Player.m_localPlayer;
+            float s = ActiveScale();
+            var deferred = new List<(int, int)>();
+            int done = 0, budget = _reserveQueue.Count;
+            while (done < maxPerCall && budget-- > 0 && _reserveQueue.TryDequeue(out var k))
             {
+                if (pl != null && map.ContainsKey(k))
+                {
+                    var pp = pl.transform.position; const float m = 16f;
+                    float x0 = k.Item1 * s - m, z0 = k.Item2 * s - m, x1 = (k.Item1 + 64) * s + m, z1 = (k.Item2 + 64) * s + m;
+                    if (pp.x >= x0 && pp.x <= x1 && pp.z >= z0 && pp.z <= z1) { deferred.Add(k); continue; }
+                }
                 BakeZone? fz;
                 lock (_bakeStreamLock)
                 {
@@ -1560,6 +1571,7 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogWarning($"[PT-reskin] ({k.Item1},{k.Item2}): {(e.InnerException ?? e).Message}"); }
             }
+            foreach (var d in deferred) _reserveQueue.Enqueue(d);   // retried once the player has moved off it
         }
 
         static void RecarveAll()

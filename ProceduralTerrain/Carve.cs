@@ -718,7 +718,10 @@ namespace ProceduralTerrain
         internal static LocationVoronoi.CorridorNetwork? GetModeNetwork(int mi, float fbCov, float fbMrg, float fbRad, float fbMinD,
                                                                         float fbChainN, float fbChainStep, float biomeMajority, out int biomeMask)
         {
-            float Peak(int idx, float fb) { float pk = fb; foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && idx < bp[mi].Length && bp[mi][idx] > pk) pk = bp[mi][idx]; } return pk; }
+            // Peak over the biomes' own (unblended) values only. The cell's blended value is used only when no biome
+            // has the param: as a floor it leaked float noise (0.8500001 vs 0.85) into the key → a new 36s network
+            // build mid-session, holding every carve on the build lock (→ 838 gate give-ups at exactly 20s).
+            float Peak(int idx, float fb) { bool any = false; float pk = float.MinValue; foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && idx < bp[mi].Length) { any = true; if (bp[mi][idx] > pk) pk = bp[mi][idx]; } } return any ? pk : fb; }
             float covP = Peak(6, fbCov), mergeP = Peak(58, fbMrg), radP = Peak(56, fbRad), minDP = Peak(63, fbMinD);
             float inlandGoal = Peak(26, fbChainN) * Mathf.Abs(Peak(27, fbChainStep));
             float minClr = (radP > 0f ? radP : 0f) + Mathf.Max(Plugin._corridorClearance, 20f);   // rim clears locations
@@ -736,6 +739,7 @@ namespace ProceduralTerrain
         // set is known, instead of on the first canal zone (measured: 76s, every canal zone + the spawn gate blocked
         // behind it). Builds are single-flighted, so a carve arriving mid-warm-up just waits for the same build.
         static int _warmGen;
+        static int _slowStampLogs;
         internal static void WarmCorridorNetworks()
         {
             if (!_corridorGraph) return;
@@ -2345,7 +2349,13 @@ namespace ProceduralTerrain
                                 // path-source abstraction: canals consume the corridor network THROUGH IPathSource
                                 // (pure pass-through here; lets the blob mode select other registered sources later).
                                 IPathSource pathSrc = new CorridorPathSource(net);
-                                pathSrc.PolylinesNear(new Vector2(zcx, zcz), zhalf + reach + 128f, canalScratch);
+                                float stampR = zhalf + reach + 128f;
+                                pathSrc.PolylinesNear(new Vector2(zcx, zcz), stampR, canalScratch);
+                                // Polylines come back WHOLE (a canal can run for km); only stamps within stampR of the
+                                // zone can reach it. Each stamp is a pure function of its global position, so skipping
+                                // the far ones changes nothing in this zone (seam-safe). Measured: 8 zones at ~15s setup.
+                                long _stT0 = System.Diagnostics.Stopwatch.GetTimestamp(); int _stAll = 0, _stKept = 0;
+                                float stampR2 = (stampR + 8f) * (stampR + 8f);
                                 foreach (var poly in canalScratch)
                                 {
                                     var runPts = viz ? new List<Vector3> { poly[0] } : null;
@@ -2361,6 +2371,9 @@ namespace ProceduralTerrain
                                         for (int st = 1; st <= nst; st++)
                                         {
                                             var pos = Vector3.Lerp(a, b, (float)st / nst);
+                                            _stAll++;
+                                            { float ddx = pos.x - zcx, ddz = pos.z - zcz; if (ddx * ddx + ddz * ddz > stampR2) continue; }
+                                            _stKept++;
                                             if (biomeMask != 0 && (biomeMask & (int)wg.GetBiome(pos.x, pos.z)) == 0) continue;   // canal only carves in its biome(s)
                                             runPts?.Add(pos);
                                             float swell = 0.5f + 0.5f * Plugin._noisePool![11].GetNoise(pos.x * 0.07f, pos.y * 0.07f, pos.z * 0.07f);
@@ -2378,6 +2391,10 @@ namespace ProceduralTerrain
                                     if (runPts != null && runPts.Count >= 2 && poly[0].x >= ownXLo && poly[0].x < ownXHi && poly[0].z >= ownZLo && poly[0].z < ownZHi)
                                         DebugViz.Line(runPts, colPath, 0.8f);
                                 }
+
+                                double _stMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _stT0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                                if (_stMs > 200 && System.Threading.Interlocked.Increment(ref _slowStampLogs) <= 30)
+                                    Log.LogInfo($"[PT-canalstamp] ({ox},{oz}) {mode.Name}: {canalScratch.Count} canals, {_stAll} stamp points, {_stKept} kept, {_stMs:F0}ms");
 
                                 // ATRIUM DOMES at network junctions — depth-scaled, noisy (central + satellites), with a
                                 // breach shaft. On the network by construction, so always reachable via the canals.
