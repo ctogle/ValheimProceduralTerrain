@@ -83,6 +83,23 @@ namespace ProceduralTerrain
         static readonly HashSet<(int ox, int oz)> _pending = new();
         static readonly HashSet<(int, int)> _persisted = new();   // in the file OR already carved-and-skipped (unmodified)
         static float _lastX = float.NaN, _lastZ;
+        // Zones the spawn gate is holding (the game wants them NOW): workers take these before anything else.
+        static readonly HashSet<(int ox, int oz)> _urgent = new();
+
+        // Gate demand → full-res carve by the bake workers. False if not running or the zone was already handled
+        // without producing a block (caller falls back to the coarse prefetcher so the gate can't wait forever).
+        internal static bool Urgent(int ox, int oz)
+        {
+            if (!_running) return false;
+            var key = (ox, oz);
+            lock (_lock)
+            {
+                if (_persisted.Contains(key)) return false;
+                foreach (var a in _active.Values) if (a.ox == ox && a.oz == oz) return true;   // already being carved
+                if (_urgent.Add(key)) { _pending.Remove(key); Monitor.PulseAll(_lock); }
+            }
+            return true;
+        }
         static long _carved, _flushedTotal;
         static uint _openHash;   // cfg hash the current bake file is keyed to; re-key when it changes
 
@@ -100,12 +117,14 @@ namespace ProceduralTerrain
             // Wait for the world to be fully loaded before capturing the seed: early in load WorldGenerator.m_world
             // exists but m_seed is still 0, which would open a junk seed-0 bake file. The player spawning is a
             // robust "world ready, seed valid" signal (and Tick needs the player anyway).
-            if (Player.m_localPlayer == null) return;
+            // Arm as soon as the world is generated (locations cached ⇒ seed valid), not when the player spawns: the
+            // spawn-area zones are requested by the gate during load, and they should get full-res carves from here.
+            if (Player.m_localPlayer == null && !Plugin._locationsCached) return;
             if (!Plugin.RollingBakeOpen()) return;   // world not ready yet; retry next tick
             _openHash = Plugin.ComputeCfgHash();     // remember what this bake file is keyed to (re-key on change)
             lock (_lock)
             {
-                _pending.Clear(); _persisted.Clear();
+                _pending.Clear(); _persisted.Clear(); _urgent.Clear();
                 foreach (var k in Plugin.RollingPersistedKeys()) _persisted.Add(k);
             }
             _lastX = float.NaN; _carved = 0; _flushedTotal = 0;
@@ -114,7 +133,7 @@ namespace ProceduralTerrain
             _sessionSw = System.Diagnostics.Stopwatch.StartNew();
             _flushSw = System.Diagnostics.Stopwatch.StartNew(); _lastFlushMs = 0;
             _running = true;
-            int n = Mathf.Clamp(ThreadCount, 1, 8);
+            int n = Mathf.Clamp(ThreadCount, 1, 16);
             _desiredWorkers = n;
             Interlocked.Exchange(ref _activeWorkers, 0);
             lock (_workersLock) _workers.Clear();
@@ -139,7 +158,7 @@ namespace ProceduralTerrain
         internal static void ApplyThreadCount()
         {
             if (!_running) return;
-            int n = Mathf.Clamp(ThreadCount, 1, 8);
+            int n = Mathf.Clamp(ThreadCount, 1, 16);
             if (n == _desiredWorkers) return;
             int old = _desiredWorkers;
             _desiredWorkers = n;
@@ -256,16 +275,33 @@ namespace ProceduralTerrain
                 (int ox, int oz) z = default; bool have = false;
                 lock (_lock)
                 {
-                    if (_pending.Count > 0)
-                    {
-                        // NEAREST-FIRST: pick the queued zone closest to the last known player position.
-                        float s = Plugin.ActiveScale();
-                        bool haveRef = !float.IsNaN(_lastX);
-                        float bestD = float.MaxValue;
-                        foreach (var k in _pending)
+                    if (_urgent.Count > 0)
+                    {   // gate demand first, nearest to the player when known
+                        float s = Plugin.ActiveScale(); bool haveRef = !float.IsNaN(_lastX); float bestD = float.MaxValue;
+                        foreach (var k in _urgent)
                         {
                             float d = haveRef ? (k.ox * s - _lastX) * (k.ox * s - _lastX) + (k.oz * s - _lastZ) * (k.oz * s - _lastZ) : 0f;
                             if (d < bestD) { bestD = d; z = k; have = true; if (!haveRef) break; }
+                        }
+                        if (have) _urgent.Remove(z);
+                    }
+                    if (!have && _pending.Count > 0)
+                    {
+                        // NEAREST-FIRST: pick the queued zone closest to the last known player position — but avoid
+                        // zones that share an edge with one another worker is carving: their neighbour check would
+                        // wait on (or redo) that carve. A small distance penalty, so nearer zones still win overall.
+                        float s = Plugin.ActiveScale();
+                        bool haveRef = !float.IsNaN(_lastX);
+                        float bestD = float.MaxValue;
+                        var busy = new HashSet<(int, int)>();
+                        foreach (var a in _active.Values) busy.Add((a.ox, a.oz));
+                        float pen = (128f * s) * (128f * s);
+                        foreach (var k in _pending)
+                        {
+                            float d = haveRef ? (k.ox * s - _lastX) * (k.ox * s - _lastX) + (k.oz * s - _lastZ) * (k.oz * s - _lastZ) : 0f;
+                            if (busy.Count > 0 && (busy.Contains((k.ox - 64, k.oz)) || busy.Contains((k.ox + 64, k.oz))
+                                                || busy.Contains((k.ox, k.oz - 64)) || busy.Contains((k.ox, k.oz + 64)))) d += pen;
+                            if (d < bestD) { bestD = d; z = k; have = true; if (!haveRef && busy.Count == 0) break; }
                         }
                         if (have) _pending.Remove(z);
                     }
@@ -273,7 +309,7 @@ namespace ProceduralTerrain
                 if (!have)
                 {
                     FlushCarved(force: true);   // nothing to do → flush any finished blocks, then sleep
-                    lock (_lock) { if (_running && _pending.Count == 0) Monitor.Wait(_lock, 1000); }
+                    lock (_lock) { if (_running && _pending.Count == 0 && _urgent.Count == 0) Monitor.Wait(_lock, 1000); }
                     continue;
                 }
                 int tid = Thread.CurrentThread.ManagedThreadId;
@@ -310,7 +346,7 @@ namespace ProceduralTerrain
             if (n > 0)
             {
                 long total = Interlocked.Add(ref _flushedTotal, n);
-                Plugin.Log.LogInfo($"[PT-rolling] flushed {n} zones (carved={Interlocked.Read(ref _carved)}, persisted this session={total}).");
+                Plugin.Log.LogInfo($"[PT-rolling] flushed {n} zones (carved={Interlocked.Read(ref _carved)}, persisted this session={total}, neighbour waits={Interlocked.Read(ref Plugin.ZoneWaits)} totalling {Interlocked.Read(ref Plugin.ZoneWaitMs) / 1000}s).");
             }
         }
 
@@ -336,7 +372,7 @@ namespace ProceduralTerrain
             Interlocked.Exchange(ref _activeWorkers, 0); _desiredWorkers = 0;
             FlushCarved(force: true);   // persist anything the workers finished but hadn't flushed
             Plugin.RollingBakeClose();
-            lock (_lock) { _pending.Clear(); _persisted.Clear(); }
+            lock (_lock) { _pending.Clear(); _persisted.Clear(); _urgent.Clear(); }
             Plugin.Log.LogInfo($"[PT-rolling] stopped (persisted {_flushedTotal} zones this session).");
         }
     }

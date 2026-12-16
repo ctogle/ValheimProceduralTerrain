@@ -356,29 +356,26 @@ namespace ProceduralTerrain
             return addh - yoffset;
         }
 
-        public override void BakeColumn(ref CarveBuffers cb, in BakeCellArgs args)
+        // ── The ONE isoform column evaluation ─────────────────────────────────────
+        // Both the 3D generator (BakeColumn) and the 2D surface query (ComposedSurfaceHeight) go through
+        // Prepare + Field, so the surface Plugin reports is the surface the generator builds (seaFade, gradFade
+        // and the base weld included). p = the 20 params in _spec order for this column.
+        internal struct Column
         {
-            int pi = PipelineIndex;
-            var P = cb.bkModeParams![pi];
-            int idx = args.cellIdx, baseIdx = idx * args.bh;
-            float[] outCol = cb.bkModeAux![pi][0];
+            public float wx, wz, addh, lamp, ts, freq, vscale, threshold, twist, flare, baseBuffer;
+            public bool active;   // amp > 0 (else the formation contributes nothing here)
+        }
 
-            float amp = P[0][idx];
-
-            float freq      = P[1][idx],  warpAmp  = P[2][idx],  warpFreq = P[3][idx], vscale  = P[4][idx];
-            float threshold = P[5][idx],  twist    = P[6][idx],  twistVary= P[7][idx], twistFq = P[8][idx];
-            float ampVary   = P[9][idx],  ampFreq  = P[10][idx], flare    = P[11][idx], yoffset = P[12][idx];
-            float smoothR   = P[13][idx], gradFade = P[14][idx], yanchor  = P[15][idx];
-            float seaAtten  = P[16][idx], seaFade  = P[17][idx], seaLevel = P[18][idx];
-            float baseBuffer = P[19][idx];
-
+        internal static Column Prepare(float[] p, float wx, float wz, WorldGenerator? wg, float gradBlur)
+        {
             var pool = Plugin._noisePool!;
-            var wg   = args.wg ?? WorldGenerator.instance;
-
-            float wx = args.worldX, wz = args.worldZ;
+            float amp = p[0], warpAmp = p[2], warpFreq = p[3], ampVary = p[9], ampFreq = p[10];
+            float yoffset = p[12], smoothR = p[13], gradFade = p[14], yanchor = p[15];
+            float seaAtten = p[16], seaFade = p[17], seaLevel = p[18], twistVary = p[7], twistFq = p[8];
+            var c = new Column { wx = wx, wz = wz, freq = p[1], vscale = p[4], threshold = p[5], twist = p[6],
+                                 flare = p[11], baseBuffer = p[19] };
             float warpx = pool[3].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
             float warpz = pool[4].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-
             float addh;
             if (yanchor != 0f) addh = yanchor;
             else if (smoothR > 0f)
@@ -390,50 +387,87 @@ namespace ProceduralTerrain
                 addh = sum / 9f;
             }
             else addh = Plugin.GroundHeight(wx + warpx, wz + warpz, wg);
-            addh -= yoffset;
+            c.addh = addh - yoffset;
+            c.active = amp > 0f;
+            if (!c.active) return c;
+
+            float lamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(wx * ampFreq, wz * ampFreq, 0f)), 0f);
+            if (gradFade > 0f && wg != null)
+            {
+                var (_, _, gmag) = Plugin.ZoneGradCache.Sample(wg, wx, wz, gradBlur);
+                lamp *= 1f - Mathf.Min(1f, gmag / gradFade);
+            }
+            // Per-mode sea-level attenuation: scale amplitude toward 0 as the surface approaches sea level.
+            if (seaFade > 0f)
+                lamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((addh - seaLevel) / seaFade);   // addh before yoffset
+            c.lamp = lamp;
+            c.ts = 1f + twistVary * pool[6].GetNoise(wx * twistFq, wz * twistFq, 0f);
+            return c;
+        }
+
+        // Raw formation SDF at world height wy (<= 0 solid).
+        internal static float Field(in Column c, float wy)
+        {
+            float rely = wy - c.addh;
+            float sy   = rely * c.vscale;
+            float ang  = wy * c.twist * c.ts;
+            float co   = Mathf.Cos(ang), ss = Mathf.Sin(ang);
+            float n    = Plugin._noisePool![7].GetNoise((c.wx * co - c.wz * ss) * c.freq, sy * c.freq, (c.wx * ss + c.wz * co) * c.freq);
+            float ft   = Mathf.Clamp01(rely / Mathf.Max(c.lamp, 0.001f));
+            float efft = c.threshold - c.flare * (4f * ft * (1f - ft));
+            float v    = rely - (n - efft) * c.lamp;
+            // Pinch-gap weld: for a band just below the anchor, force the field at least as solid as a plain
+            // downward ramp (min with rely, which is <0 there) so noise can't punch a void between the
+            // formation base and the vanilla surface it should fuse into. Below the band the SDF is already solid.
+            if (c.baseBuffer > 0f && rely < 0f && rely > -c.baseBuffer) v = Mathf.Min(v, rely);
+            return v;
+        }
+
+        // TOPMOST crossing of the formation (the surface you'd walk on), scanning DOWN from above its reach.
+        // Falls back to the anchor when the column never goes solid in range.
+        internal static float TopSurface(in Column c)
+        {
+            if (!c.active) return c.addh;
+            float hi = 1.5f * Mathf.Max(c.lamp, 0.001f) + 2f, lo = -hi, step = 1f;
+            float prevD = hi, prev = Field(c, c.addh + hi);
+            for (float d = hi - step; d >= lo; d -= step)
+            {
+                float f = Field(c, c.addh + d);
+                if (prev > 0f && f <= 0f)
+                {
+                    float a = d, b = prevD;   // a solid, b air
+                    for (int j = 0; j < 12; j++) { float m = (a + b) * 0.5f; if (Field(c, c.addh + m) <= 0f) a = m; else b = m; }
+                    return c.addh + (a + b) * 0.5f;
+                }
+                prev = f; prevD = d;
+            }
+            return c.addh;
+        }
+
+        [ThreadStatic] static float[]? _colP;
+
+        public override void BakeColumn(ref CarveBuffers cb, in BakeCellArgs args)
+        {
+            int pi = PipelineIndex;
+            var P = cb.bkModeParams![pi];
+            int idx = args.cellIdx, baseIdx = idx * args.bh;
+            float[] outCol = cb.bkModeAux![pi][0];
+
+            var p = _colP ??= new float[_spec.Length];
+            for (int k = 0; k < p.Length; k++) p[k] = P[k][idx];
+            var col = Prepare(p, args.worldX, args.worldZ, args.wg ?? WorldGenerator.instance, GradBlurRadius);
             // Store coarse addh UNCONDITIONALLY — the baseline field must be defined at every cell for
             // PrepareColumn's bilinear correction. Amplitude gates whether the correction is APPLIED
             // (via colAmp), never whether the baseline EXISTS. Storing only at amp>0 left stale
             // [ThreadStatic] baselines at absent/faded cells → garbage correction → boundary spikes.
             if (cb.bkModeBaseline != null && pi < cb.bkModeBaseline.Length && cb.bkModeBaseline[pi] != null)
-                cb.bkModeBaseline[pi]![idx] = addh;
+                cb.bkModeBaseline[pi]![idx] = col.addh;
 
             // Amplitude gate: no carving contribution here, but the baseline above is already recorded.
-            if (amp <= 0f) { for (int cy = 0; cy < args.bh; cy++) outCol[baseIdx + cy] = 0f; return; }
+            if (!col.active) { for (int cy = 0; cy < args.bh; cy++) outCol[baseIdx + cy] = 0f; return; }
 
-            float lamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(wx * ampFreq, wz * ampFreq, 0f)), 0f);
-            if (gradFade > 0f && wg != null)
-            {
-                var (_, _, gmag) = Plugin.ZoneGradCache.Sample(wg, wx, wz, GradBlurRadius);
-                lamp *= 1f - Mathf.Min(1f, gmag / gradFade);
-            }
-
-            // Per-mode sea-level attenuation: scale amplitude toward 0 as the surface approaches sea level.
-            if (seaFade > 0f)
-            {
-                float baseSurfaceH = addh + yoffset;   // GetHeight-derived surface (before yoffset shift)
-                lamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((baseSurfaceH - seaLevel) / seaFade);
-            }
-
-            float ts = 1f + twistVary * pool[6].GetNoise(wx * twistFq, wz * twistFq, 0f);
             for (int cy = 0; cy < args.bh; cy++)
-            {
-                float wy   = args.extLoS + cy * args.s;
-                float rely = wy - addh;
-                float sy   = rely * vscale;
-                float ang  = wy * twist * ts;
-                float c    = Mathf.Cos(ang), ss = Mathf.Sin(ang);
-                float n    = pool[7].GetNoise((wx * c - wz * ss) * freq, sy * freq, (wx * ss + wz * c) * freq);
-                float ft   = Mathf.Clamp01(rely / Mathf.Max(lamp, 0.001f));
-                float efft = threshold - flare * (4f * ft * (1f - ft));
-                float v    = rely - (n - efft) * lamp;
-                // Pinch-gap weld: for a band just below the anchor, force the field at least as solid as a plain
-                // downward ramp (min with rely, which is <0 there) so noise can't punch a void between the
-                // formation base and the vanilla surface it should fuse into. Below the band the SDF is already solid.
-                if (baseBuffer > 0f && rely < 0f && rely > -baseBuffer)
-                    v = Mathf.Min(v, rely);
-                outCol[baseIdx + cy] = v;
-            }
+                outCol[baseIdx + cy] = Field(col, args.extLoS + cy * args.s);
             // ABOVE the topmost surface, the raw field (v = rely − n·lamp) PLATEAUS — the noise tracks height, so
             // it stays ~constant instead of growing. The compose unions this against the growing baseSDF (min), and
             // where the plateau races the base they cross over column-to-column → surface terracing. Fix: replace the
@@ -1241,6 +1275,50 @@ namespace ProceduralTerrain
             _zoneFaceOrder.Enqueue(key);
             while (_zoneFaceCache.Count > ZoneFaceCap && _zoneFaceOrder.TryDequeue(out var old))
                 if (!old.Equals(key)) _zoneFaceCache.TryRemove(old, out _);
+            if (c.percolValid) lock (_zoneOwnLock) System.Threading.Monitor.PulseAll(_zoneOwnLock);   // wake EnsureFixpoint waiters
+        }
+
+        // ── Per-zone single flight ───────────────────────────────────────────────
+        // A zone's field (setup + fill) is expensive at full res. Without this, parallel bake workers each rebuilt
+        // the same uncarved neighbour inside EnsureFixpoint (~3x the work in mountains). Owner = the thread carving
+        // the zone or computing its face cache. A thread may only WAIT on an owner that is not itself waiting, so
+        // waits form chains, never cycles (no deadlock); otherwise it computes, as before.
+        static readonly object _zoneOwnLock = new();
+        static readonly Dictionary<(int, int), int> _zoneOwner = new();
+        static readonly HashSet<int> _waitingThreads = new();
+        internal static long ZoneWaits, ZoneWaitMs;
+        internal static bool ClaimZone((int, int) z)
+        {
+            int me = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            lock (_zoneOwnLock) { if (_zoneOwner.TryGetValue(z, out var o) && o != me) return false; _zoneOwner[z] = me; return true; }
+        }
+        internal static void ReleaseZone((int, int) z)
+        {
+            int me = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            lock (_zoneOwnLock) { if (_zoneOwner.TryGetValue(z, out var o) && o == me) _zoneOwner.Remove(z); System.Threading.Monitor.PulseAll(_zoneOwnLock); }
+        }
+        // Wait for another thread's work on z to publish a valid face cache. True = it's there now (skip computing).
+        // False = caller should compute it (no one else owns it, or waiting could deadlock); caller then owns z if claimed.
+        internal static bool WaitForZoneFace((int, int) z, out bool claimed)
+        {
+            claimed = false;
+            int me = System.Threading.Thread.CurrentThread.ManagedThreadId;
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool waited = false;
+            lock (_zoneOwnLock)
+            {
+                while (true)
+                {
+                    if (_zoneFaceCache.TryGetValue(z, out var c) && c.percolValid) break;
+                    if (!_zoneOwner.TryGetValue(z, out var o) || o == me) { _zoneOwner[z] = me; claimed = true; break; }
+                    if (_waitingThreads.Contains(o)) break;                      // owner is waiting → don't chain into a cycle
+                    _waitingThreads.Add(me); waited = true;
+                    System.Threading.Monitor.Wait(_zoneOwnLock, 250);
+                    _waitingThreads.Remove(me);
+                }
+            }
+            if (waited) { System.Threading.Interlocked.Increment(ref ZoneWaits); System.Threading.Interlocked.Add(ref ZoneWaitMs, (long)((System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency)); }
+            return _zoneFaceCache.TryGetValue(z, out var c2) && c2.percolValid;
         }
 
         // Set true during parallel bake to suppress main-thread-only side effects.
@@ -2372,6 +2450,12 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] vegdump: {e}"); }
             });
+            new Terminal.ConsoleCommand("pt_reskin", "pt_reskin [on|off] — auto re-skin loaded zones when their full-res bake lands (default off)", args =>
+            {
+                if (args.Length >= 2) _autoReskin = args[1].Equals("on", StringComparison.OrdinalIgnoreCase) || args[1] == "1";
+                args.Context?.AddString($"[PT] auto re-skin {(_autoReskin ? "ON" : "OFF")}");
+                Log.LogInfo($"[PT-reskin] auto re-skin {(_autoReskin ? "ON" : "OFF")}");
+            });
             new Terminal.ConsoleCommand("pt_bakereload", "pt_bakereload [file] — re-skin all loaded zones (baked zones come back full-res from the in-memory index, which the rolling bake keeps current). 'file' also closes + re-scans the bake file first (use after uploading a .bin to a running server; not while the rolling bake is writing)", args =>
             {
                 try
@@ -3006,7 +3090,7 @@ namespace ProceduralTerrain
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
             // Re-skin loaded zones whose full-res bake just landed. Throttled: FindObjectsOfTypeAll is not cheap.
-            if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(2);
+            if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(_autoReskin ? 2 : 64);
             if (_reserveFrame % 10 == 0) RefreshTerrainModSnapshot(false);   // workers read this copy (LocProtectRadius)
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)

@@ -147,6 +147,7 @@ namespace ProceduralTerrain
                     return;
                 }
             }
+            if (!_rollCapturing) _liveCarvedZones[(ox, oz)] = 0;   // this zone's live skin is a coarse carve → eligible for re-skin
 
             // +1 guard cell on the far (+x/+z) side: interpolation needs a coarse neighbor past the
             // last owned voxel. Without it, far-edge owned voxels clamp to a flat cell when CellVox>overlap
@@ -740,10 +741,12 @@ namespace ProceduralTerrain
         // behind it). Builds are single-flighted, so a carve arriving mid-warm-up just waits for the same build.
         static int _warmGen;
         static int _slowStampLogs;
+        internal static volatile bool _corridorWarmBusy;   // true while the background warm-up runs (the gate's clock waits for it)
         internal static void WarmCorridorNetworks()
         {
             if (!_corridorGraph) return;
             int gen = System.Threading.Interlocked.Increment(ref _warmGen);
+            _corridorWarmBusy = true;
             System.Threading.Tasks.Task.Run(() =>
             {
                 try
@@ -769,6 +772,7 @@ namespace ProceduralTerrain
                     Log.LogInfo($"[PT-corridorwarm] graph {gMs:F0}ms + {nets} mode network(s), total {sw.Elapsed.TotalMilliseconds:F0}ms (background, at location load)");
                 }
                 catch (Exception e) { Log.LogWarning($"[PT-corridorwarm] failed: {e}"); }
+                finally { if (gen == _warmGen) _corridorWarmBusy = false; }
             });
         }
 
@@ -837,12 +841,18 @@ namespace ProceduralTerrain
                 }
 
                 var (zox, zoz, inFace) = worklist.Dequeue();
+                bool claimedN = false;
 
-                if (!_zoneFaceCache.TryGetValue((zox, zoz), out var existingNc) || !existingNc.percolValid)
+                if ((!_zoneFaceCache.TryGetValue((zox, zoz), out var existingNc) || !existingNc.percolValid)
+                    && !(_rollCapturing && WaitForZoneFace((zox, zoz), out claimedN)))
                 {
-                    var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
-                    ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
-                    computed++;
+                    try
+                    {
+                        var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
+                        ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
+                        computed++;
+                    }
+                    finally { if (claimedN) ReleaseZone((zox, zoz)); }
                 }
 
                 if (!_zoneFaceCache.TryGetValue((zox, zoz), out var nc)) continue;
@@ -3275,53 +3285,14 @@ namespace ProceduralTerrain
             var pipe = _pipeline;
             for (int k = 0; k < pipe.Length; k++)
             {
-                if (!(pipe[k] is IsotropicFormation)) continue;
+                if (!(pipe[k] is IsotropicFormation iso)) continue;
                 int mi = pipe[k].PipelineIndex;
                 if (mi < 0 || mi >= bp.Length) continue;
                 var P = bp[mi];
-                if (P == null || P.Length < 16) continue;
-                float amp = P[0]; if (amp <= 0f) continue;
-                float freq = P[1], warpAmp = P[2], warpFreq = P[3], vscale = P[4], threshold = P[5],
-                      twist = P[6], twistVary = P[7], twistFq = P[8], ampVary = P[9], ampFreq = P[10],
-                      flare = P[11], yoffset = P[12], smoothR = P[13], yanchor = P[15];
-                float warpx = pool[3].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                float warpz = pool[4].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                float addh;
-                if (yanchor != 0f) addh = yanchor;
-                else if (smoothR > 0f)
-                {
-                    float s9 = 0f;
-                    for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) s9 += GroundHeight(wx + dx * smoothR + warpx, wz + dz * smoothR + warpz, wg);
-                    addh = s9 / 9f;
-                }
-                else addh = GroundHeight(wx + warpx, wz + warpz, wg);
-                addh -= yoffset;
-                float lamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(wx * ampFreq, wz * ampFreq, 0f)), 0.001f);
-                float ts   = 1f + twistVary * pool[6].GetNoise(wx * twistFq, wz * twistFq, 0f);
-                // Column SDF at rely=d: d - (n(d) - efft(d))*lamp. Surface = root. Scan a ±1.5·lamp window for a
-                // sign change (the formation displacement is bounded by ~lamp), then bisect. Mirrors BakeColumn.
-                float F(float d)
-                {
-                    float wy = addh + d, sy = d * vscale, ang = wy * twist * ts;
-                    float c = Mathf.Cos(ang), ss = Mathf.Sin(ang);
-                    float n = pool[7].GetNoise((wx * c - wz * ss) * freq, sy * freq, (wx * ss + wz * c) * freq);
-                    float ft = Mathf.Clamp01(d / lamp);
-                    float efft = threshold - flare * (4f * ft * (1f - ft));
-                    return d - (n - efft) * lamp;
-                }
-                float lo = -1.5f * lamp, hi = 1.5f * lamp, prev = F(lo), pd = lo, droot = 0f; bool found = false;
-                for (int i = 1; i <= 12; i++)
-                {
-                    float d = lo + (hi - lo) * i / 12f, fd = F(d);
-                    if ((prev <= 0f) != (fd <= 0f))
-                    {
-                        float a = pd, b = d;
-                        for (int j = 0; j < 14; j++) { float m = (a + b) * 0.5f; if ((F(a) <= 0f) == (F(m) <= 0f)) a = m; else b = m; }
-                        droot = (a + b) * 0.5f; found = true; break;
-                    }
-                    prev = fd; pd = d;
-                }
-                h = addh + (found ? droot : 0f);
+                if (P == null || P.Length < 20) continue;
+                if (P[0] <= 0f) continue;
+                // Same column evaluation as the generator (IsotropicFormation.BakeColumn); take its TOPMOST crossing.
+                h = IsotropicFormation.TopSurface(IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius));
             }
             // canvas on → heightmap modes are already in GroundHeight (m_baseHeights = patched GetBiomeHeight); canvas
             // off → compose them here. Either way ComposedSurfaceHeight = vanilla + caldera + isoform, no double.
@@ -3708,7 +3679,7 @@ namespace ProceduralTerrain
         // session fell back to vanilla veg/location placement on vanilla heights.
         static readonly Dictionary<(int, int), (float first, float ready)> _waits = new();
         const float GiveUpSec  = 20f;    // after the prefetcher became able to carve: a genuinely stalled/failed carve
-        const float BackstopSec = 180f;  // from the first hold, whatever the state: never wedge a zone forever
+        const float BackstopSec = 180f;  // from the first hold, only while the prefetcher still can't work: never wedge a zone forever
 
         static bool Prefix(ZoneSystem __instance, Vector2s zoneID, ZoneSystem.SpawnMode mode,
                            out GameObject root, ref bool __result)
@@ -3718,6 +3689,18 @@ namespace ProceduralTerrain
             if (mode != ZoneSystem.SpawnMode.Full && mode != ZoneSystem.SpawnMode.Ghost) return true;
             if (_isGen != null && (bool)_isGen.Invoke(__instance, new object[] { zoneID })!) return true;  // already generated → don't block revisits
 
+            // Voxheim sets its scale when the first zone activates, and Carve does nothing until the scale is
+            // known, so on a new world nothing could be carved before the gate let a zone through (deadlock until
+            // the backstop). Voxheim's scale is the zone Heightmap's m_scale: read it from the zone prefab here.
+            if (Plugin._scale == null || Plugin._scale.Value <= 0f)
+            {
+                var hm = __instance.m_zonePrefab != null ? __instance.m_zonePrefab.GetComponentInChildren<Heightmap>() : null;
+                if (hm != null && hm.m_scale > 0f)
+                {
+                    Plugin._scale = hm.m_scale;
+                    Plugin.Log.LogInfo($"[ProceduralTerrain] scale resolved to {hm.m_scale} from the zone prefab (before any zone activated)");
+                }
+            }
             var (ox, oz) = ZonePrefetcher.ZoneOrigin(zoneID.x, zoneID.y);
             // Dungeon interiors / out-of-world zones (world-coord ~1e6) are NOT PT surface terrain. Don't gate or
             // prefetch them — otherwise they flood the FIFO queue with slow live-carves and starve real near-play
@@ -3729,21 +3712,23 @@ namespace ProceduralTerrain
                 return true;
             }
             var key = (zoneID.x, zoneID.y);
-            if (ZonePrefetcher.IsReady(ox, oz)) { _waits.Remove(key); return true; }   // carved → proceed, conform works
+            if (ZonePrefetcher.IsReady(ox, oz) || Plugin.HasBakedZone(ox, oz)) { _waits.Remove(key); return true; }   // carved or baked → proceed (Generate serves the bake)
 
             float now = Time.realtimeSinceStartup;
-            bool canWork = Plugin._locationsCached && Player.m_localPlayer != null;
+            // Ready = locations cached, player present, and the corridor warm-up finished (on a new world it builds
+            // for ~60s and carves wait on it). World generation itself can hold zones for 100s+ before any of this.
+            bool canWork = Plugin._locationsCached && !Plugin._corridorWarmBusy;
             if (!_waits.TryGetValue(key, out var w)) w = (now, float.NaN);
             if (canWork && float.IsNaN(w.ready)) w.ready = now;
             float waited = float.IsNaN(w.ready) ? 0f : now - w.ready;
-            if (waited >= GiveUpSec || now - w.first >= BackstopSec)      // carve stuck/failed → don't wedge the zone
+            if (waited >= GiveUpSec || (float.IsNaN(w.ready) && now - w.first >= BackstopSec))      // carve stuck/failed → don't wedge the zone
             {
                 Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since prefetch could carve) — vanilla placement.");
                 _waits.Remove(key);
                 return true;
             }
             _waits[key] = w;
-            ZonePrefetcher.Request(ox, oz);
+            if (!RollingBake.Urgent(ox, oz)) ZonePrefetcher.Request(ox, oz);   // bake workers carve it full-res; coarse prefetch only without them
             __result = false;                                               // not spawned → ZoneSystem retries next tick
             return false;
         }

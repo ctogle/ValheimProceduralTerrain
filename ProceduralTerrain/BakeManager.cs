@@ -324,6 +324,15 @@ namespace ProceduralTerrain
 
         // v4 streamed read: seek to the zone's block, gunzip it, deserialize. Decoded zones are cached (FIFO)
         // so the double-call (Carve's bw check + PopulateSparseFromBake) and nearby re-gens don't re-read.
+        // Cheap "is there a full-res bake for this zone" (no decode) — the spawn gate's readiness check.
+        internal static bool HasBakedZone(int ox, int oz)
+        {
+            if (_bakeData != null) return _bakeData.ContainsKey((ox, oz));
+            if (_freshCarved.ContainsKey((ox, oz))) return true;
+            lock (_bakeStreamLock)
+                return _freshServe.ContainsKey((ox, oz)) || _bakeZoneCache.ContainsKey((ox, oz)) || (_bakeIndex != null && _bakeIndex.ContainsKey((ox, oz)));
+        }
+
         internal static bool TryGetBakeZone(int ox, int oz, out BakeZone z)
         {
             if (_bakeData != null) return _bakeData.TryGetValue((ox, oz), out z);
@@ -333,6 +342,7 @@ namespace ProceduralTerrain
             {
                 if (_bakeZoneCache.TryGetValue((ox, oz), out z)) return true;
                 if (_freshServe.TryGetValue((ox, oz), out z)) return true;
+                if (_freshCarved.TryGetValue((ox, oz), out z)) return true;   // carved by a bake worker, not flushed yet
                 if (!_bakeIndex.TryGetValue((ox, oz), out var loc)) return false;
                 try
                 {
@@ -1037,12 +1047,13 @@ namespace ProceduralTerrain
             // carves keep their own coarse res. Matches what WriteBakeFile does globally for a full pt_bake.
             _coarseOverrideXZ = _bakeCoarseXZ; _coarseOverrideY = _bakeCoarseY;
             _rollCapturing = true; _rollCaptured = null;
+            bool claimed = ClaimZone((ox, oz));   // neighbours' EnsureFixpoint waits for this carve instead of redoing it
             try
             {
                 var (yLo, yHi) = ComputeYBoundsPublic(ox, oz, 64, s, wg);
                 Carve(null, ox, oz, 64, yLo, yHi);
             }
-            finally { _rollCapturing = false; _coarseOverrideXZ = 0; _coarseOverrideY = 0; }
+            finally { _rollCapturing = false; _coarseOverrideXZ = 0; _coarseOverrideY = 0; if (claimed) ReleaseZone((ox, oz)); }
             var z = _rollCaptured; _rollCaptured = null;
             if (z == null) return false;
             _freshCarved[(ox, oz)] = z;   // kept in RAM so the re-skin after flush never reads back what was just written
@@ -1519,6 +1530,13 @@ namespace ProceduralTerrain
         internal static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _reserveQueue = new();
         static int _reserved;
 
+        // Auto re-skin of loaded zones when their full-res bake lands. OFF by default (pt_reskin on|off) while we
+        // find out whether it is what leaves zones vanilla/half-built on a new world. Off: fresh zones only move
+        // into the RAM cache, so a zone that loads later still gets them without reading the file back.
+        internal static bool _autoReskin = false;
+        // Zones whose current skin came from a live (coarse) carve. Only these need a re-skin when their bake lands;
+        // a zone the gate held for a full-res bake carve already shows the full-res result.
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), byte> _liveCarvedZones = new();
         internal static void DrainReserveQueue(int maxPerCall)
         {
             if (_reserveQueue.IsEmpty) return;
@@ -1539,7 +1557,7 @@ namespace ProceduralTerrain
             int done = 0, budget = _reserveQueue.Count;
             while (done < maxPerCall && budget-- > 0 && _reserveQueue.TryDequeue(out var k))
             {
-                if (pl != null && map.ContainsKey(k))
+                if (_autoReskin && pl != null && map.ContainsKey(k))
                 {
                     var pp = pl.transform.position; const float m = 16f;
                     float x0 = k.Item1 * s - m, z0 = k.Item2 * s - m, x1 = (k.Item1 + 64) * s + m, z1 = (k.Item2 + 64) * s + m;
@@ -1550,12 +1568,13 @@ namespace ProceduralTerrain
                 {
                     _freshServe.TryGetValue(k, out fz);
                     _freshServe.Remove(k);
-                    if (fz != null && map.ContainsKey(k))
+                    if (fz != null && (map.ContainsKey(k) || !_autoReskin))
                     {   // hand to the normal FIFO cache so the async skin over the next frames still finds it in RAM
                         _bakeZoneCache[k] = fz; _bakeCacheOrder.Enqueue(k);
                         while (_bakeCacheOrder.Count > _bakeCacheCap) _bakeZoneCache.Remove(_bakeCacheOrder.Dequeue());
                     }
                 }
+                if (!_autoReskin || !_liveCarvedZones.TryRemove(k, out _)) continue;
                 if (!map.TryGetValue(k, out var zoneObj)) continue;   // not loaded → it serves from the bake when it loads
                 var hmap = _hmapField.GetValue(zoneObj);
                 if (hmap == null) continue;
@@ -1569,7 +1588,7 @@ namespace ProceduralTerrain
                     int n = System.Threading.Interlocked.Increment(ref _reserved);
                     if (n <= 20 || n % 50 == 0) Log.LogInfo($"[PT-reskin] ({k.Item1},{k.Item2}) re-skinned from fresh bake (#{n}, queue {_reserveQueue.Count})");
                 }
-                catch (Exception e) { Log.LogWarning($"[PT-reskin] ({k.Item1},{k.Item2}): {(e.InnerException ?? e).Message}"); }
+                catch (Exception e) { Log.LogWarning($"[PT-reskin] ({k.Item1},{k.Item2}) failed: {e.InnerException ?? e}"); }
             }
             foreach (var d in deferred) _reserveQueue.Enqueue(d);   // retried once the player has moved off it
         }

@@ -441,7 +441,7 @@ namespace ProceduralTerrain
                         if (k == "rollinghud")
                             RollingBake.ShowHud = (v == "1" || v == "true");
                         if (k == "rollingthreads" && int.TryParse(v, out int rth))
-                            { RollingBake.ThreadCount = Mathf.Clamp(rth, 1, 8); RollingBake.ApplyThreadCount(); }
+                            { RollingBake.ThreadCount = Mathf.Clamp(rth, 1, 16); RollingBake.ApplyThreadCount(); }
                         if (k == "rollingradius" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float rrm))
                             { RollingBake.RadiusMeters = Mathf.Clamp(rrm, 64f, 5000f); RollingBake.ForceRescan(); }
                         if (k == "rollingmovestep" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float rms))
