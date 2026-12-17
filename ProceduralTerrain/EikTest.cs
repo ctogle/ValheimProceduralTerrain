@@ -30,7 +30,7 @@ namespace ProceduralTerrain
 
                     bool[]? Run(int mode, out int bw, out int bh, out double setMs, out double eikMs, out int runs)
                     {
-                        _zoneFaceCache.Clear(); NeighborFieldCache.Clear();
+                        _noNbrReuse = true;   // build every field fresh (the capture is pre-island, so face caches don't matter)
                         _eikModeOverride = mode; _capSolid = null; _capEikRuns = 0; _capEikRunsAtCap = 0;
                         Carve(null, ox, oz, W, yLo, yHi);
                         bw = _capBw; bh = _capBh; setMs = _capSetupMs; eikMs = _capEikMs; runs = _capEikRunsAtCap;
@@ -72,7 +72,7 @@ namespace ProceduralTerrain
                 Log.LogInfo($"[PT-eiktest] TOTAL {zones} zones around ({cox},{coz}): vs permode flipped lazy={totFlipL} ({(totSolid > 0 ? 100.0 * totFlipL / totSolid : 0):F3}%) end={totFlipE} ({(totSolid > 0 ? 100.0 * totFlipE / totSolid : 0):F3}%)  setup ms permode/lazy/end={setP:F0}/{setL:F0}/{setE:F0}  eikonal ms {eikP:F0}/{eikL:F0}/{eikE:F0}  passes {runsP}/{runsL}/{runsE}");
             }
             catch (Exception e) { Log.LogWarning($"[PT-eiktest] failed: {e}"); }
-            finally { _coarseOverrideXZ = 0; _coarseOverrideY = 0; _forceFreshCarve = false; _captureField = false; _eikModeOverride = 0; _capSolid = null; }
+            finally { _coarseOverrideXZ = 0; _coarseOverrideY = 0; _forceFreshCarve = false; _captureField = false; _eikModeOverride = 0; _capSolid = null; _noNbrReuse = false; }
         }
     }
 }

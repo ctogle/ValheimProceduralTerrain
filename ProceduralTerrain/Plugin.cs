@@ -974,6 +974,8 @@ namespace ProceduralTerrain
         internal static bool EikLazy => EikMode != 0;
         [ThreadStatic] internal static bool _captureField;     // pt_eiktest: copy the post-blur field sign + setup timing
         [ThreadStatic] internal static bool[]? _capSolid;
+        [ThreadStatic] internal static float[]? _capField;          // pt_nbrcheck: full post-blur field
+        [ThreadStatic] internal static bool _noNbrReuse, _lastCarveNbReused, _nbrEarlyReuse;   // pt_nbrcheck: force/observe neighbour-field reuse
         [ThreadStatic] internal static int _capBw, _capBh, _capEikRuns, _capEikRunsAtCap;
         [ThreadStatic] internal static double _capSetupMs, _capEikMs;
         internal static bool  _eikonal             = false;   // Path B: redistance the running field to true distance after each mode. OFF by default — current modes read zero-crossing elevation/normal (don't need |grad|=1). Enable only for distance-metric modes; it's a per-mode cost that explodes at fine coarseXZ.
@@ -1274,7 +1276,9 @@ namespace ProceduralTerrain
         // multi-KB entries → multi-GB heap → GC overhead climbs and the bake ETA creeps up. Cap it — an evicted
         // neighbour just gets recomputed on demand by EnsureFixpoint (already the miss path), so bounding is safe.
         static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _zoneFaceOrder = new();
-        const int ZoneFaceCap = 1024;
+        const int ZoneFaceCap = 16384;   // was 1024: evictions forced full neighbour rebuilds; entry ≈ 8·bh·bw bytes
+        internal static long ZoneFaceBytes, ZoneFaceEvictions;
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), byte> _zoneFaceEverValid = new();
 
         // m_heights surface-write queue: the generator (PTGenerator.Generate, main-thread today / worker-thread once
         // bogey flips the off-thread attribute) enqueues a zone center; the main-thread pump (Update) drains it and
@@ -1283,10 +1287,13 @@ namespace ProceduralTerrain
         internal static void EnqueueHeightmapWrite(float cx, float cy, float cz) => _mheightsWriteQueue.Enqueue(new Vector3(cx, cy, cz));
         internal static void PutZoneFace((int, int) key, ZoneFaceCache c)
         {
+            if (!_zoneFaceCache.ContainsKey(key) && c.negX != null)
+                System.Threading.Interlocked.Add(ref ZoneFaceBytes, 8L * c.bh * c.bw);
             _zoneFaceCache[key] = c;
+            if (c.percolValid) _zoneFaceEverValid.TryAdd(key, 0);
             _zoneFaceOrder.Enqueue(key);
             while (_zoneFaceCache.Count > ZoneFaceCap && _zoneFaceOrder.TryDequeue(out var old))
-                if (!old.Equals(key)) _zoneFaceCache.TryRemove(old, out _);
+                if (!old.Equals(key) && _zoneFaceCache.TryRemove(old, out var ev)) { if (ev.negX != null) System.Threading.Interlocked.Add(ref ZoneFaceBytes, -8L * ev.bh * ev.bw); ZoneFaceEvictions++; }
             if (c.percolValid) lock (_zoneOwnLock) System.Threading.Monitor.PulseAll(_zoneOwnLock);   // wake EnsureFixpoint waiters
         }
 
@@ -2470,6 +2477,15 @@ namespace ProceduralTerrain
                 var (cox, coz) = ZoneOriginFromWorld(p.x, p.z, ActiveScale());
                 args.Context?.AddString($"[PT] eikonal test: {n}x{n} zones around ({cox},{coz}) — running in background, see log [PT-eiktest]");
                 new System.Threading.Thread(() => EikTestRun(cox, coz, n)) { IsBackground = true, Name = "PTEikTest" }.Start();
+            });
+            new Terminal.ConsoleCommand("pt_nbrcheck", "pt_nbrcheck [n=1] [x z] — prove neighbour-field reuse is exact: carve each zone via the neighbour path (skips setup+fill) and fresh, compare the fields; background thread; results as [PT-nbrcheck]", args =>
+            {
+                int n = args.Length >= 2 && int.TryParse(args[1], out var nn) ? Mathf.Clamp(nn, 1, 7) : 1;
+                Vector3 p = Player.m_localPlayer != null ? Player.m_localPlayer.transform.position : Vector3.zero;
+                if (args.Length >= 4 && float.TryParse(args[2], out var ax) && float.TryParse(args[3], out var az)) p = new Vector3(ax, 0, az);
+                var (cox, coz) = ZoneOriginFromWorld(p.x, p.z, ActiveScale());
+                args.Context?.AddString($"[PT] neighbour-reuse check: {n}x{n} zones around ({cox},{coz}) — background, see log [PT-nbrcheck]");
+                new System.Threading.Thread(() => NbrCheckRun(cox, coz, n)) { IsBackground = true, Name = "PTNbrCheck" }.Start();
             });
             new Terminal.ConsoleCommand("pt_reskin", "pt_reskin [on|off] — auto re-skin loaded zones when their full-res bake lands (default off)", args =>
             {

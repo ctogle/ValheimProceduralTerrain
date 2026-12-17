@@ -264,6 +264,12 @@ namespace ProceduralTerrain
                     if (_persisted.Contains(key) || _inFlight.Contains(key)) continue;
                     _pending.Add(key);
                 }
+                // Drop queued work left behind by the move: anything beyond the radius (+1 zone) of where the player
+                // is now. Urgent entries the spawn gate still wants get re-added on its next poll.
+                float keep = RadiusMeters + zoneWorld, keep2 = keep * keep;
+                int dropP = _pending.RemoveWhere(k => { float ax = k.ox * s - cx, az = k.oz * s - cz; return ax * ax + az * az > keep2; });
+                int dropU = _urgent.RemoveWhere(k => { float ax = k.ox * s - cx, az = k.oz * s - cz; return ax * ax + az * az > keep2; });
+                if (dropP + dropU > 0) Plugin.Log.LogInfo($"[PT-rolling] moved: dropped {dropP} queued + {dropU} urgent zone(s) beyond {keep:F0}m");
                 Monitor.PulseAll(_lock);   // wake all idle workers
             }
         }
@@ -358,7 +364,7 @@ namespace ProceduralTerrain
             if (n > 0)
             {
                 long total = Interlocked.Add(ref _flushedTotal, n);
-                Plugin.Log.LogInfo($"[PT-rolling] flushed {n} zones (carved={Interlocked.Read(ref _carved)}, persisted this session={total}, neighbour waits={Interlocked.Read(ref Plugin.ZoneWaits)} totalling {Interlocked.Read(ref Plugin.ZoneWaitMs) / 1000}s).");
+                Plugin.Log.LogInfo($"[PT-rolling] flushed {n} zones (carved={Interlocked.Read(ref _carved)}, persisted this session={total}, neighbour waits={Interlocked.Read(ref Plugin.ZoneWaits)} totalling {Interlocked.Read(ref Plugin.ZoneWaitMs) / 1000}s, facecache {Plugin._zoneFaceCache.Count} zones {Interlocked.Read(ref Plugin.ZoneFaceBytes) >> 20}MB evicted={Plugin.ZoneFaceEvictions}, nbrfield hits={NeighborFieldCache.Hits} puts={NeighborFieldCache.Puts} evicted={NeighborFieldCache.Evictions}).");
             }
         }
 

@@ -43,21 +43,23 @@ namespace ProceduralTerrain
     // prefetch path). Byte-capped (neighborfieldcachemb, 0 = off), oldest-first eviction; cleared on cfg reload.
     static class NeighborFieldCache
     {
-        sealed class Entry { public int extLo, bh, bw; public float[] f = null!; }
+        sealed class Entry { public int extLo, bh, bw; public bool any, any3d; public float[] f = null!; }
         static readonly Dictionary<(int, int), Entry> _map = new();
         static readonly LinkedList<(int, int)> _order = new();
         static readonly object _lock = new();
         static long _bytes;
         internal static long CapBytes = 256L << 20;
         internal static long Hits, Puts, Evictions;
+        internal static long Bytes { get { lock (_lock) return _bytes; } }
+        internal static int Count { get { lock (_lock) return _map.Count; } }
 
-        internal static void Put(int ox, int oz, int extLo, int bh, int bw, float[] buf)
+        internal static void Put(int ox, int oz, int extLo, int bh, int bw, float[] buf, bool any, bool any3d)
         {
             if (CapBytes <= 0) return;
             int n = bw * bh * bw;
             long sz = (long)n * 4;
             if (sz > CapBytes) return;
-            var e = new Entry { extLo = extLo, bh = bh, bw = bw, f = new float[n] };
+            var e = new Entry { extLo = extLo, bh = bh, bw = bw, any = any, any3d = any3d, f = new float[n] };
             Array.Copy(buf, e.f, n);
             lock (_lock)
             {
@@ -72,9 +74,9 @@ namespace ProceduralTerrain
         }
 
         // One-shot: a zone is carved once, so a hit removes the entry.
-        internal static bool TryTake(int ox, int oz, int extLo, int bh, int bw, float[] buf)
+        internal static bool TryTake(int ox, int oz, int extLo, int bh, int bw, float[] buf, out bool any, out bool any3d)
         {
-            Entry? e;
+            Entry? e; any = any3d = false;
             lock (_lock)
             {
                 if (!_map.TryGetValue((ox, oz), out e)) return false;
@@ -82,12 +84,14 @@ namespace ProceduralTerrain
             }
             if (e.extLo != extLo || e.bh != bh || e.bw != bw) return false;
             Array.Copy(e.f, buf, e.f.Length);
+            any = e.any; any3d = e.any3d;
             long h = System.Threading.Interlocked.Increment(ref Hits);
             if (h % 100 == 1) Plugin.Log.LogInfo($"[PT-nbfield] hits={h} puts={Puts} evictions={Evictions} held={_bytes >> 20}MB");
             return true;
         }
 
         internal static void Clear() { lock (_lock) { _map.Clear(); _order.Clear(); _bytes = 0; } }
+        internal static void Remove(int ox, int oz) { lock (_lock) { if (_map.TryGetValue((ox, oz), out var e)) { _bytes -= (long)e.f.Length * 4; _map.Remove((ox, oz)); _order.Remove((ox, oz)); } } }
     }
 
     public partial class Plugin
@@ -212,11 +216,26 @@ namespace ProceduralTerrain
             SetupMark("noise");
 
             int   cw4     = cw4Early;
+            // EnsureFixpoint already built this zone's raw field (setup + fill) while checking it as a neighbour →
+            // take it and skip both. Nothing after the fill reads setup state except the two mode flags stored with it.
+            bool any3dActive = false;
+            // DISABLED in production (_nbrEarlyReuse is pt_nbrcheck-only): skipping setup gave a different field.
+            bool nbReused = _nbrEarlyReuse && heightGrid == null && Plugin._bakeCheckRemaining <= 0 && Plugin._composeDumpSb == null && !_noNbrReuse
+                && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out anyPipelineActive, out any3dActive);
+            bool nbFillReused = false;
+            if (nbReused)
+            {
+                _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
+                _setupTopStr = "neighbour-field reused";
+            }
+            else
+            {
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
             _setupTopStr = SetupTop(12);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
 
-            ModeActivity(knownVanilla, out anyPipelineActive, out bool any3dActive);
+            ModeActivity(knownVanilla, out anyPipelineActive, out any3dActive);
+            }
             // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
             if (Plugin._bakeCheckRemaining > 0)
             {
@@ -224,14 +243,16 @@ namespace ProceduralTerrain
                 System.Array.Fill(Plugin._dbgSurfH, float.NaN);
             }
             else Plugin._dbgSurfH = null;
-            if (heightGrid == null && Plugin._dbgSurfH == null && Plugin._composeDumpSb == null
-                && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf))
-            { }   // EnsureFixpoint already built this exact raw field while checking a neighbour — reuse it
+            if (nbReused) { }   // field taken from NeighborFieldCache above (test only)
+            else if (heightGrid == null && Plugin._dbgSurfH == null && Plugin._composeDumpSb == null && !_noNbrReuse
+                && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out _, out _))
+            { nbFillReused = true; }   // fill-only reuse (setup still ran): EnsureFixpoint built this raw field as a neighbour
             else if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
                 FillPhase1(buf, bw, bh, extLo, s, ox, oz, overlap, wg, cw4, nearbyLocs, heightGrid);
             else
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
             _phFill = System.Diagnostics.Stopwatch.GetTimestamp();
+            _lastCarveNbReused = nbReused || nbFillReused;
 
             int blurPasses = BlurPassesFor(cw4, anyPipelineActive, out var blurProf);
 
@@ -242,6 +263,7 @@ namespace ProceduralTerrain
                 int n = bw * bh * bw; var sol = new bool[n];
                 for (int i = 0; i < n; i++) sol[i] = buf[i] < 0f;
                 _capSolid = sol; _capBw = bw; _capBh = bh;
+                _capField = new float[n]; Array.Copy(buf, _capField, n);
                 _capSetupMs = (_phSetup - _ph0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 _capEikMs = 0; if (_setupMarks != null) foreach (var (l, ms) in _setupMarks) if (l == "eikonal") _capEikMs += ms;
                 _capEikRunsAtCap = _capEikRuns;
@@ -818,6 +840,7 @@ namespace ProceduralTerrain
             ( 0,  1, 2),
         };
 
+        internal static long _nbrWhyEvicted, _nbrWhyBaked, _nbrWhyNew;
         static void EnsureFixpoint(int ox, int oz, int w,
                                    bool ungNX, bool ungPX, bool ungNZ, bool ungPZ)
         {
@@ -855,11 +878,16 @@ namespace ProceduralTerrain
                 if ((!_zoneFaceCache.TryGetValue((zox, zoz), out var existingNc) || !existingNc.percolValid)
                     && !(_rollCapturing && WaitForZoneFace((zox, zoz), out claimedN)))
                 {
+                    // Why does this neighbour need a rebuild? evicted = we had its faces this session; baked = in the
+                    // bake from an earlier session (faces aren't stored); new = never carved.
+                    string why = _zoneFaceEverValid.ContainsKey((zox, zoz)) ? "evicted" : HasBakedZone(zox, zoz) ? "baked" : "new";
+                    System.Threading.Interlocked.Increment(ref why == "evicted" ? ref _nbrWhyEvicted : ref why == "baked" ? ref _nbrWhyBaked : ref _nbrWhyNew);
                     try
                     {
                         var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
                         ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
                         computed++;
+                        Log.LogInfo($"[PT-nbr] ({ox},{oz}) rebuilt neighbour ({zox},{zoz}): {why}  (totals evicted={_nbrWhyEvicted} baked={_nbrWhyBaked} new={_nbrWhyNew}; nbrfield {NeighborFieldCache.Count} fields {NeighborFieldCache.Bytes >> 20}MB)");
                     }
                     finally { if (claimedN) ReleaseZone((zox, zoz)); }
                 }
@@ -1074,7 +1102,7 @@ namespace ProceduralTerrain
                 FillPhase1(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, cw4, nearby);
             else
                 VanillaFill(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, null);
-            NeighborFieldCache.Put(ox, oz, extLo, bhZ, bwZ, buf);   // pre-blur raw field, for this zone's own carve
+            NeighborFieldCache.Put(ox, oz, extLo, bhZ, bwZ, buf, anyActive, any3d);   // pre-blur raw field + mode flags, so this zone's own carve skips setup AND fill
             int nbPasses = BlurPassesFor(cw4, anyActive, out var nbProf);
             if (nbPasses > 0)
             {
@@ -3759,7 +3787,7 @@ namespace ProceduralTerrain
                 return true;
             }
             _waits[key] = w;
-            if (!rolling) ZonePrefetcher.Request(ox, oz);   // coarse prefetch only without the bake workers
+            ZonePrefetcher.Request(ox, oz);   // coarse carve too, so Voxheim never live-carves it on the main thread; the bake's full-res version follows
             __result = false;                                               // not spawned → ZoneSystem retries next tick
             return false;
         }

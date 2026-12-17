@@ -1505,7 +1505,7 @@ namespace ProceduralTerrain
             _heightCache.Clear();
             VanillaHeight.Clear();
             lock (_surfHCache) _surfHCache.Clear();
-            _zoneFaceCache.Clear();
+            _zoneFaceCache.Clear(); _zoneFaceEverValid.Clear(); System.Threading.Interlocked.Exchange(ref ZoneFaceBytes, 0);
             NeighborFieldCache.Clear();
             _locationPositions.Clear();
             _locationsCached = false;
@@ -1601,7 +1601,7 @@ namespace ProceduralTerrain
             VanillaHeight.Clear();
             ClearComposedSurfCache();
             lock (_surfHCache) _surfHCache.Clear();
-            _zoneFaceCache.Clear();
+            _zoneFaceCache.Clear(); _zoneFaceEverValid.Clear(); System.Threading.Interlocked.Exchange(ref ZoneFaceBytes, 0);
             NeighborFieldCache.Clear();
 
             if (_skinMethod == null || _unskinMethod == null || _hmapField == null)
