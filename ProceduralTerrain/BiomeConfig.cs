@@ -526,6 +526,8 @@ namespace ProceduralTerrain
                             _composeMode = (v == "sequential" || v == "1") ? 1 : 0;
                         if (k == "eikonal")
                             _eikonal = v == "1" || v == "true";
+                        if (k == "eikonalmode")
+                            _eikonalMode = v == "lazy" ? 1 : v == "end" ? 2 : 0;
                         if (k == "coarsexz" && int.TryParse(v, out int cxz))
                             _coarseXZ = Mathf.Clamp(cxz, 1, 64);
                         if (k == "coarsey" && int.TryParse(v, out int cyv))

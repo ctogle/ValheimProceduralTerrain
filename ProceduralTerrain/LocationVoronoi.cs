@@ -101,6 +101,14 @@ namespace ProceduralTerrain
                 CorridorGraph? g = null;
                 var gblob = Plugin.TryReadNetBlob(slot);
                 if (gblob != null) g = DeserializeGraph(gblob, inHash);
+                {
+                    // DIAG: why does the stored graph get rejected? stored hash vs this session's inputs, plus an ORDER-INDEPENDENT
+                    // hash of the same inputs — if that one is stable across sessions while inHash isn't, the location order moved.
+                    uint stored = 0; try { if (gblob != null && gblob.Length >= 10) stored = BitConverter.ToUInt32(gblob, 6); } catch { }
+                    ulong unord = 0; float sumExt = 0f; int zeroExt = 0;
+                    foreach (var l in locs) { unord += Fnv(Fnv(Fnv(2166136261u, Fb(l.pos.x)), Fb(l.pos.y)), Fb(l.extR)); sumExt += l.extR; if (l.extR <= 0f) zeroExt++; }
+                    Plugin.Log.LogInfo($"[PT-corridorgraph] inputs: n={locs.Count} inHash={inHash:X8} stored={(gblob == null ? "none" : stored.ToString("X8"))} unordered={unord:X16} sumExtR={sumExt:F1} zeroExtR={zeroExt} locProtectR={Plugin.LocProtectR} steiner={steinerSpacing} clr={clearance} → {(g != null ? "accepted" : "rejected/absent")}");
+                }
                 string src = "built";
                 if (g != null) { _graphId++; src = "loaded from bake"; }
                 else

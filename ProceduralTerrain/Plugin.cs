@@ -964,6 +964,18 @@ namespace ProceduralTerrain
         internal static float _riverBandFade       = 4f;     // metres over which the river protection tapers out above the dome top
         internal static int   _blendMode           = 1;      // default sdf: bake each present biome, crossfade output columns (correct at dissimilar-profile boundaries). 0=param (one blended bake; chirps at differing-frequency borders — ablation/compat only)
         internal static int   _composeMode         = 0;      // 0=legacy (per-voxel blend in FillPhase1); 1=sequential (Path B: compose modes into a running coarse SDF in pipeline order, then interpolate)
+        // eikonalmode: permode = redistance after EVERY active mode (original); lazy = only right before a mode that reads
+        // the field as a distance (NeedsEikonal) and once at the end. Changes field values away from the crossing → cfgHash.
+        // end = only before a mode that actually READS the field as distances (SurfaceBlobs) + once at the end.
+        // (isoform's NeedsEikonal only switches the pass ON for its zones; it reads the field only via the zero crossing.)
+        internal static int   _eikonalMode         = 0;       // 0 = permode, 1 = lazy, 2 = end
+        [ThreadStatic] internal static int _eikModeOverride;   // pt_eiktest: 1 = permode, 2 = lazy, 3 = end
+        internal static int EikMode => _eikModeOverride == 0 ? _eikonalMode : _eikModeOverride - 1;
+        internal static bool EikLazy => EikMode != 0;
+        [ThreadStatic] internal static bool _captureField;     // pt_eiktest: copy the post-blur field sign + setup timing
+        [ThreadStatic] internal static bool[]? _capSolid;
+        [ThreadStatic] internal static int _capBw, _capBh, _capEikRuns, _capEikRunsAtCap;
+        [ThreadStatic] internal static double _capSetupMs, _capEikMs;
         internal static bool  _eikonal             = false;   // Path B: redistance the running field to true distance after each mode. OFF by default — current modes read zero-crossing elevation/normal (don't need |grad|=1). Enable only for distance-metric modes; it's a per-mode cost that explodes at fine coarseXZ.
         internal static int   _coarseXZ            = 4;      // coarse bake cell size in voxels, XZ (4=default; higher=cheaper/blockier). The XZ resolution of the whole bake grid.
         internal static int   _coarseY             = 1;      // Path B running-field cell size in voxels, Y (1=full-res Y; higher=cheaper/less vertical detail).
@@ -2449,6 +2461,15 @@ namespace ProceduralTerrain
                     Log.LogInfo(msg); Console.instance?.Print(msg);
                 }
                 catch (Exception e) { Log.LogError($"[PT] vegdump: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_eiktest", "pt_eiktest [n=3] [x z] — carve an n×n block of zones (around the player or world x z) at full bake res with eikonalmode permode vs lazy vs end; compares the fields + timings, background thread; results in the log as [PT-eiktest]", args =>
+            {
+                int n = args.Length >= 2 && int.TryParse(args[1], out var nn) ? Mathf.Clamp(nn, 1, 7) : 3;
+                Vector3 p = Player.m_localPlayer != null ? Player.m_localPlayer.transform.position : Vector3.zero;
+                if (args.Length >= 4 && float.TryParse(args[2], out var ax) && float.TryParse(args[3], out var az)) p = new Vector3(ax, 0, az);
+                var (cox, coz) = ZoneOriginFromWorld(p.x, p.z, ActiveScale());
+                args.Context?.AddString($"[PT] eikonal test: {n}x{n} zones around ({cox},{coz}) — running in background, see log [PT-eiktest]");
+                new System.Threading.Thread(() => EikTestRun(cox, coz, n)) { IsBackground = true, Name = "PTEikTest" }.Start();
             });
             new Terminal.ConsoleCommand("pt_reskin", "pt_reskin [on|off] — auto re-skin loaded zones when their full-res bake lands (default off)", args =>
             {

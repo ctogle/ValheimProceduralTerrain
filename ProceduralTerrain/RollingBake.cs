@@ -43,6 +43,13 @@ namespace ProceduralTerrain
         static readonly System.Collections.Concurrent.ConcurrentDictionary<int, (int ox, int oz, long startMs)> _active = new();
         static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), bool> _warnedHang = new();
         internal static int ActiveCount => _active.Count;
+        // Seconds the zone has been in a worker's hands; -1 if no worker is carving it right now.
+        internal static double ActiveSecFor(int ox, int oz)
+        {
+            long now = _sessionSw?.ElapsedMilliseconds ?? 0;
+            foreach (var a in _active.Values) if (a.ox == ox && a.oz == oz) return (now - a.startMs) / 1000.0;
+            return -1;
+        }
         internal static double OldestActiveSec
         {
             get
@@ -81,7 +88,12 @@ namespace ProceduralTerrain
         // (you stand on / reactivate them first). Dequeue scans for the nearest; cheap (queue is small unless
         // you're outrunning the bake, and that's exactly when proximity ordering matters most).
         static readonly HashSet<(int ox, int oz)> _pending = new();
-        static readonly HashSet<(int, int)> _persisted = new();   // in the file OR already carved-and-skipped (unmodified)
+        static readonly HashSet<(int, int)> _persisted = new();
+        // Zones a worker has dequeued and not yet marked persisted. Updated under _lock in the SAME critical section as
+        // the dequeue and the persist, so no enqueue path (ring refill, idle fill, gate Urgent) can re-add a zone that's
+        // mid-carve. Without it a 2-minute blob carve got picked up again by other workers (measured: 36 duplicate carves,
+        // one zone carved 4× — 3 of them concurrently).
+        static readonly HashSet<(int, int)> _inFlight = new();   // in the file OR already carved-and-skipped (unmodified)
         static float _lastX = float.NaN, _lastZ;
         // Zones the spawn gate is holding (the game wants them NOW): workers take these before anything else.
         static readonly HashSet<(int ox, int oz)> _urgent = new();
@@ -95,7 +107,7 @@ namespace ProceduralTerrain
             lock (_lock)
             {
                 if (_persisted.Contains(key)) return false;
-                foreach (var a in _active.Values) if (a.ox == ox && a.oz == oz) return true;   // already being carved
+                if (_inFlight.Contains(key)) return true;   // already being carved
                 if (_urgent.Add(key)) { _pending.Remove(key); Monitor.PulseAll(_lock); }
             }
             return true;
@@ -225,7 +237,7 @@ namespace ProceduralTerrain
         static int TryFill(int ox, int oz)
         {
             var key = (ox, oz);
-            if (_persisted.Contains(key) || _pending.Contains(key) || ZonePrefetcher.IsFarZone(ox, oz)) return 0;
+            if (_persisted.Contains(key) || _inFlight.Contains(key) || _pending.Contains(key) || ZonePrefetcher.IsFarZone(ox, oz)) return 0;
             _pending.Add(key);
             return 1;
         }
@@ -249,7 +261,7 @@ namespace ProceduralTerrain
                     if (ddx * ddx + ddz * ddz > r2) continue;
                     if (ZonePrefetcher.IsFarZone(ox, oz)) continue;
                     var key = (ox, oz);
-                    if (_persisted.Contains(key)) continue;
+                    if (_persisted.Contains(key) || _inFlight.Contains(key)) continue;
                     _pending.Add(key);
                 }
                 Monitor.PulseAll(_lock);   // wake all idle workers
@@ -283,7 +295,7 @@ namespace ProceduralTerrain
                             float d = haveRef ? (k.ox * s - _lastX) * (k.ox * s - _lastX) + (k.oz * s - _lastZ) * (k.oz * s - _lastZ) : 0f;
                             if (d < bestD) { bestD = d; z = k; have = true; if (!haveRef) break; }
                         }
-                        if (have) _urgent.Remove(z);
+                        if (have) { _urgent.Remove(z); _inFlight.Add(z); }
                     }
                     if (!have && _pending.Count > 0)
                     {
@@ -303,7 +315,7 @@ namespace ProceduralTerrain
                                                 || busy.Contains((k.ox, k.oz - 64)) || busy.Contains((k.ox, k.oz + 64)))) d += pen;
                             if (d < bestD) { bestD = d; z = k; have = true; if (!haveRef && busy.Count == 0) break; }
                         }
-                        if (have) _pending.Remove(z);
+                        if (have) { _pending.Remove(z); _inFlight.Add(z); }
                     }
                 }
                 if (!have)
@@ -321,10 +333,10 @@ namespace ProceduralTerrain
                         lock (_writeLock) _carvedBlocks.Add((z.ox, z.oz, blk, len));
                         Interlocked.Increment(ref _carved);
                     }
-                    lock (_lock) _persisted.Add(z);   // mark done even if unmodified → don't re-enqueue
+                    lock (_lock) { _persisted.Add(z); _inFlight.Remove(z); }   // mark done even if unmodified → don't re-enqueue
                 }
                 catch (Exception e) { Plugin.Log.LogWarning($"[PT-rolling] carve ({z.ox},{z.oz}) failed: {e}"); }
-                finally { _active.TryRemove(tid, out _); }
+                finally { _active.TryRemove(tid, out _); lock (_lock) _inFlight.Remove(z); }   // failed → may be retried
                 FlushCarved(force: false);
             }
             FlushCarved(force: true);

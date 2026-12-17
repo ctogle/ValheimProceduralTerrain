@@ -214,7 +214,7 @@ namespace ProceduralTerrain
             int   cw4     = cw4Early;
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
-            _setupTopStr = SetupTop(5);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
+            _setupTopStr = SetupTop(12);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
 
             ModeActivity(knownVanilla, out anyPipelineActive, out bool any3dActive);
             // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
@@ -237,6 +237,15 @@ namespace ProceduralTerrain
 
             BlurField(buf, tmp, orig, bw, bh, blurPasses, blurProf);
             _phBlur = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_captureField)
+            {
+                int n = bw * bh * bw; var sol = new bool[n];
+                for (int i = 0; i < n; i++) sol[i] = buf[i] < 0f;
+                _capSolid = sol; _capBw = bw; _capBh = bh;
+                _capSetupMs = (_phSetup - _ph0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                _capEikMs = 0; if (_setupMarks != null) foreach (var (l, ms) in _setupMarks) if (l == "eikonal") _capEikMs += ms;
+                _capEikRunsAtCap = _capEikRuns;
+            }
 
             if (_islandRemoval && anyPipelineActive) {   // vanilla heightfield has no floating solid → skip the flood
                 int islandBufSize = bw * bh * bw;
@@ -1611,6 +1620,7 @@ namespace ProceduralTerrain
                 }
 
                 // (2) per mode: [derive incoming] -> bake -> compose -> redistance.
+                bool eikLazy = EikLazy, eikEnd = EikMode == 2, eikDirty = false;   // eikDirty: field changed since the last redistance
                 bool firstBlobViz = true;   // only the first surface_blobs mode clears the zone overlay; later ones append
                 SetupMark("runinit");
                 string? prevMode = null;
@@ -1636,6 +1646,8 @@ namespace ProceduralTerrain
                     // SurfaceBlobs: SDF→SDF operator — union noise-modulated balls onto EVERY surface
                     // (floors + ceilings) via |D| − rEff, reading the running distance field in place.
                     // Needs eikonal=true for metric |D|. Skips the normal bake/compose path.
+                    if (needsEikonal && eikLazy && eikDirty && (eikEnd ? mode is SurfaceBlobs : mode.NeedsEikonal))
+                    { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); eikDirty = false; EikCount(); SetupMark("eikonal"); }
                     if (mode is SurfaceBlobs)
                     {
                         // Discrete spheres CENTERED ON the surface → clear hemispheres. Snap a jittered
@@ -2733,7 +2745,8 @@ namespace ProceduralTerrain
                             }
                         }
                         Log.LogDebug($"[PT-blobs] centers={centers.Count} L={L:F0} rad=[{minR:F1},{maxR:F1}] stretchN={stretchN:F1} carve={carve} branches={branchEvents} branchprob={branchProb:F2} flow={flowSteer:F2} hub={hubSeek:F2} maxreach={maxChainReach:F0}m ridgeratio={ridgeRatio:F1} solidVoxels={dbgHit} curv=[{curvMin:F3},{curvMax:F3}] shafts={shaftStamps.Count}");
-                        if (needsEikonal) RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2);
+                        if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                        else eikDirty = true;
                         continue;
                     }
 
@@ -2767,6 +2780,7 @@ namespace ProceduralTerrain
                         }
                         _composeIncoming = true;
                     }
+                    SetupMark(anchored ? "anchor" : mode.Name);
 
                     // bake this mode (respecting blendMode) with incoming inputs active for anchored modes
                     for (int cx4 = 0; cx4 < cw4; cx4++)
@@ -2782,6 +2796,7 @@ namespace ProceduralTerrain
                         else                 mode.BakeColumn(ref _cb, in bargs);
                     }
                     _composeIncoming = false;
+                    SetupMark(mode.Name);
 
                     // compose this mode's coarse-sampled column into the running field
                     var aux = _cb.bkModeAux![mi][0];
@@ -2837,9 +2852,14 @@ namespace ProceduralTerrain
                     // redistance so the next mode reads a true distance field — only when enabled
                     // (current modes read zero-crossing elevation/normal, which don't need |grad|=1;
                     // this per-mode pass is what makes fine coarseXZ explode, so it's off by default).
-                    if (needsEikonal) RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2);
+                    SetupMark("compose");
+                    if (needsEikonal && !eikLazy) { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                    else eikDirty = true;
+                    prevMode = null;
                 }
                 if (prevMode != null) SetupMark(prevMode);
+                if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
+                { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
             }
             SetupMark("tail");
         }
@@ -2878,6 +2898,7 @@ namespace ProceduralTerrain
         // distance from the zero-crossing (|grad|=1) while preserving sign and the surface. Grid nx*nz
         // columns of height bh, layout [(cx*nz+cz)*bh + cy]; per-axis world spacings hx,hz (XZ), hy (Y)
         // — anisotropy handled in the Godunov solve. Fully deterministic (fixed sweep orders).
+        static void EikCount() { if (_captureField) _capEikRuns++; }
         static void RedistanceEikonal(float[] f, int nx, int nz, int bh, float hx, float hy, float hz, int rounds)
         {
             int n = nx * nz * bh;
@@ -3678,7 +3699,12 @@ namespace ProceduralTerrain
         // the prefetcher can work (locations not cached yet), so a retry cap ran out at load → ~600-800 zones a
         // session fell back to vanilla veg/location placement on vanilla heights.
         static readonly Dictionary<(int, int), (float first, float ready)> _waits = new();
-        const float GiveUpSec  = 20f;    // after the prefetcher became able to carve: a genuinely stalled/failed carve
+        const float GiveUpSec  = 20f;    // COARSE-PREFETCH fallback only (no bake workers): after the prefetcher became able to carve
+        // With the bake workers running, a queued zone is just waiting its (nearest-first) turn — a flat deadline gave
+        // up on the whole outer ring of a new world (measured: every give-up 6-9 zones out). Only a carve that is
+        // actually IN a worker's hands this long counts as stuck (worst measured carve: 142s).
+        const float StallSec    = 300f;
+        const float QueueBackstopSec = 1200f;   // never wedge a queued zone forever (e.g. workers all stuck)
         const float BackstopSec = 180f;  // from the first hold, only while the prefetcher still can't work: never wedge a zone forever
 
         static bool Prefix(ZoneSystem __instance, Vector2s zoneID, ZoneSystem.SpawnMode mode,
@@ -3721,14 +3747,19 @@ namespace ProceduralTerrain
             if (!_waits.TryGetValue(key, out var w)) w = (now, float.NaN);
             if (canWork && float.IsNaN(w.ready)) w.ready = now;
             float waited = float.IsNaN(w.ready) ? 0f : now - w.ready;
-            if (waited >= GiveUpSec || (float.IsNaN(w.ready) && now - w.first >= BackstopSec))      // carve stuck/failed → don't wedge the zone
+            bool rolling = canWork && RollingBake.Urgent(ox, oz);              // bake workers carve it full-res, nearest first
+            double inHand = rolling ? RollingBake.ActiveSecFor(ox, oz) : -1;
+            bool giveUp = rolling
+                ? (inHand >= StallSec || waited >= QueueBackstopSec)
+                : (waited >= GiveUpSec || (float.IsNaN(w.ready) && now - w.first >= BackstopSec));
+            if (giveUp)      // carve stuck/failed → don't wedge the zone
             {
-                Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since prefetch could carve) — vanilla placement.");
+                Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since carving was possible{(rolling ? $", {(inHand < 0 ? "still queued" : $"in a worker {inHand:F0}s")}" : ", coarse prefetch")}) — vanilla placement.");
                 _waits.Remove(key);
                 return true;
             }
             _waits[key] = w;
-            if (!RollingBake.Urgent(ox, oz)) ZonePrefetcher.Request(ox, oz);   // bake workers carve it full-res; coarse prefetch only without them
+            if (!rolling) ZonePrefetcher.Request(ox, oz);   // coarse prefetch only without the bake workers
             __result = false;                                               // not spawned → ZoneSystem retries next tick
             return false;
         }

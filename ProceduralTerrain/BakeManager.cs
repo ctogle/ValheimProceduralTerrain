@@ -85,6 +85,7 @@ namespace ProceduralTerrain
               .Append(_blendMode).Append(',').Append(_composeMode).Append(',').Append(_eikonal ? 1 : 0).Append(',')
               .Append(_bakeCoarseXZ).Append(',').Append(_bakeCoarseY).Append(',').Append(_bakeStep).Append(',').Append(_noiseCount).Append(',')
               .Append(_surfaceFullRes ? 1 : 0).Append(',').Append(_vanillaHeight ? 1 : 0);
+            if (_eikonal && _eikonalMode != 0) sb.Append(_eikonalMode == 1 ? ",eik=lazy" : ",eik=end");
 
             uint hash = 2166136261u;
             for (int i = 0; i < sb.Length; i++) hash = (hash ^ (byte)sb[i]) * 16777619u;
