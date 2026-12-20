@@ -506,6 +506,8 @@ namespace ProceduralTerrain
                             NeighborFieldCache.CapBytes = (long)Mathf.Max(0, nfc) << 20;   // perf-only → not in the bake cfg-hash
                         if (k == "fixpointmaxzones" && int.TryParse(v, out int fmz))
                             _fixpointMaxZones = Mathf.Max(1, fmz);
+                        if (k == "islandradius" && int.TryParse(v, out int irad))
+                            _islandRadius = Mathf.Clamp(irad, 0, 8);
                         if (k == "coastfade" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float cf))
                             _coastFade = Mathf.Max(0f, cf);
                         if (k == "coaststrength" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float cst))

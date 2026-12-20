@@ -954,7 +954,8 @@ namespace ProceduralTerrain
         internal static float _biomeBlendRadius    = 192f;
         internal static bool  _biomeBlendSmooth    = true;   // false=linear, true=smoothstep
         internal static int   _transitionBlurPasses = 0;     // min blur passes for any active zone (off: blur shown to add artifacts; shipped cfg also sets 0)
-        internal static int   _fixpointMaxZones     = 8;     // EnsureFixpoint hop cap
+        internal static int   _fixpointMaxZones     = 8;     // retired (old EnsureFixpoint cap); parsed, unused
+        internal static int   _islandRadius         = 2;     // island grounding resolved over zones within this many zones
         internal static float _coastFade           = 0f;     // world units from the OCEAN BIOME (coastline distance, NOT height) over which Ocean inflates into the blend → suppress carving near the real coast, leave low inland biomes alone (0=off)
         internal static float _coastStrength       = 1f;     // gain on the coastFade Ocean weight — >1 lets Ocean dominate the blend (harder suppression) past the 50/50 a weight of 1 gives
         internal static float _riverProtect        = 0f;     // gain on river-weight Ocean inflation: suppress carving inside river corridors + banks (0=off; >1 widens/strengthens)
@@ -975,7 +976,7 @@ namespace ProceduralTerrain
         [ThreadStatic] internal static bool _captureField;     // pt_eiktest: copy the post-blur field sign + setup timing
         [ThreadStatic] internal static bool[]? _capSolid;
         [ThreadStatic] internal static float[]? _capField;          // pt_nbrcheck: full post-blur field
-        [ThreadStatic] internal static bool _noNbrReuse, _lastCarveNbReused, _nbrEarlyReuse;   // pt_nbrcheck: force/observe neighbour-field reuse
+        [ThreadStatic] internal static bool _noNbrReuse, _lastCarveNbReused, _nbrEarlyReuse, _nbrFillOnly;   // pt_nbrcheck: force/observe neighbour-field reuse
         [ThreadStatic] internal static int _capBw, _capBh, _capEikRuns, _capEikRunsAtCap;
         [ThreadStatic] internal static double _capSetupMs, _capEikMs;
         internal static bool  _eikonal             = false;   // Path B: redistance the running field to true distance after each mode. OFF by default — current modes read zero-crossing elevation/normal (don't need |grad|=1). Enable only for distance-metric modes; it's a per-mode cost that explodes at fine coarseXZ.
@@ -989,6 +990,7 @@ namespace ProceduralTerrain
         [ThreadStatic] internal static int _coarseOverrideXZ;
         [ThreadStatic] internal static int _coarseOverrideY;
         internal static int   CellVox  { get { int c = _coarseOverrideXZ > 0 ? _coarseOverrideXZ : _coarseXZ; return c < 1 ? 1 : c; } }  // XZ coarse cell size (voxels)
+        internal static int   ResTag   => CellVox * 256 + CellVoxY;   // resolution identity for shared neighbour caches
         internal static int   CellVoxY { get { int c = _coarseOverrideY  > 0 ? _coarseOverrideY  : _coarseY;  return c < 1 ? 1 : c; } }  // Path B field Y coarse cell size (voxels)
         internal static bool  _surfaceFullRes       = true;   // surface-anchored modes: replace coarse-interp baseline with full-res addh (kills coarse faceting cliffs)
         internal static bool  _vanillaHeight        = true;   // sample ground via vanilla HeightmapBuilder (biome-blended, matches rendered terrain) instead of single-biome GetHeight
@@ -1258,25 +1260,24 @@ namespace ProceduralTerrain
 
         // ── Cross-zone grounding face cache ──────────────────────────────────────
         // Indexed by (ox, oz) territory origin.
-        // Each face array is [bh * bw] bytes: 0=air, 1=grounded solid.
-        // Faces are at the territory boundary: negX=cx=overlap, posX=cx=overlap+w-1, etc.
+        // Region labels for the zone's 4 territory faces, from the zone's OWN field only (no neighbour input):
+        // [bh * bw] ushorts, 0 = air, 1 = solid grounded within this zone's field, >=2 = ungrounded solid region id
+        // (same id = connected inside this field). Faces: negX=cx=overlap, posX=cx=overlap+w-1, etc.
+        // Cross-zone grounding is resolved per carve (ResolveGrounding), never stored.
         internal struct ZoneFaceCache {
             public int extLo, bh, bw;
-            public bool[] negX,    posX,    negZ,    posZ;    // [bh * bw]; true = grounded solid
-            public bool[] negXAir, posXAir, negZAir, posZAir; // [bh * bw]; true = air connected to boundary
-            // percol[from, to]: ungrounded blob at face 'from' percolates through this zone to face 'to'.
-            // Face indices: 0=NegX 1=PosX 2=NegZ 3=PosZ. Diagonal (from==to) is always false.
-            // percolValid: true only when ComputeZoneFaceCache populated percol; Carve's island-BFS
-            // entry fills negX/posX/negZ/posZ correctly but cannot compute percol.
-            public bool percolValid;
-            public bool[,] percol;
+            public ushort[] negX, posX, negZ, posZ;   // ushort: same 8·bh·bw bytes/entry as the old 8 bool faces
+            public int nLabels;        // region ids used: 2 .. nLabels-1
+            public int res;            // ResTag of the carve that produced it (coarse and full-res never mix)
+            public bool percolValid;   // true = labels present
         }
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), ZoneFaceCache> _zoneFaceCache = new();
         // FIFO-bounded: island-removal writes a face cache PER ZONE; during a big bake that's tens of thousands of
         // multi-KB entries → multi-GB heap → GC overhead climbs and the bake ETA creeps up. Cap it — an evicted
         // neighbour just gets recomputed on demand by EnsureFixpoint (already the miss path), so bounding is safe.
         static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _zoneFaceOrder = new();
-        const int ZoneFaceCap = 16384;   // was 1024: evictions forced full neighbour rebuilds; entry ≈ 8·bh·bw bytes
+        const int ZoneFaceCap = 16384;                  // entry count bound (rarely the binding one)
+        const long ZoneFaceCapBytes = 1024L << 20;     // 1 GB: entries are ~1-2 MB (8·bh·bw), so ~500-1000 zones
         internal static long ZoneFaceBytes, ZoneFaceEvictions;
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), byte> _zoneFaceEverValid = new();
 
@@ -1287,12 +1288,14 @@ namespace ProceduralTerrain
         internal static void EnqueueHeightmapWrite(float cx, float cy, float cz) => _mheightsWriteQueue.Enqueue(new Vector3(cx, cy, cz));
         internal static void PutZoneFace((int, int) key, ZoneFaceCache c)
         {
+            // A coarse (live/prefetch) result never replaces a finer one: the bake's full-res data wins.
+            if (_zoneFaceCache.TryGetValue(key, out var cur) && cur.res != c.res && cur.res < c.res) return;
             if (!_zoneFaceCache.ContainsKey(key) && c.negX != null)
                 System.Threading.Interlocked.Add(ref ZoneFaceBytes, 8L * c.bh * c.bw);
             _zoneFaceCache[key] = c;
             if (c.percolValid) _zoneFaceEverValid.TryAdd(key, 0);
             _zoneFaceOrder.Enqueue(key);
-            while (_zoneFaceCache.Count > ZoneFaceCap && _zoneFaceOrder.TryDequeue(out var old))
+            while ((_zoneFaceCache.Count > ZoneFaceCap || System.Threading.Interlocked.Read(ref ZoneFaceBytes) > ZoneFaceCapBytes) && _zoneFaceOrder.TryDequeue(out var old))
                 if (!old.Equals(key) && _zoneFaceCache.TryRemove(old, out var ev)) { if (ev.negX != null) System.Threading.Interlocked.Add(ref ZoneFaceBytes, -8L * ev.bh * ev.bw); ZoneFaceEvictions++; }
             if (c.percolValid) lock (_zoneOwnLock) System.Threading.Monitor.PulseAll(_zoneOwnLock);   // wake EnsureFixpoint waiters
         }
@@ -3128,7 +3131,6 @@ namespace ProceduralTerrain
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
             // Re-skin loaded zones whose full-res bake just landed. Throttled: FindObjectsOfTypeAll is not cheap.
             if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(_autoReskin ? 2 : 64);
-            if (_reserveFrame % 10 == 0) RefreshTerrainModSnapshot(false);   // workers read this copy (LocProtectRadius)
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)
 

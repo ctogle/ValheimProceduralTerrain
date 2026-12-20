@@ -54,7 +54,7 @@ namespace ProceduralTerrain
         internal static void BuildLocationCache()
         {
             if (_locationsCached) return;
-            // MAIN-THREAD ONLY: reads TerrainModifier.GetAllInstances() + tm.transform (Unity, main-thread-only). The
+            // MAIN-THREAD ONLY: loads location prefabs to measure their TerrainModifier reach (Unity, main-thread-only). The
             // rolling-bake worker reaches here via Carve; let it skip (the bake is PURELY PROCEDURAL — location
             // protection is a live overlay applied in Generate, so the worker never needs the cache). The main thread
             // (Generate / Tick) builds it. Fixes "get_transform can only be called from the main thread".
@@ -66,11 +66,15 @@ namespace ProceduralTerrain
             if (entries.Count == 0) return;
             _locationPositions.Clear();
             int buried = 0;
+            var reachByPos = new Dictionary<Vector2, float>();
             foreach (var (pos, extR, hash) in entries)
             {
                 if (_buriedLocHashes.Contains(hash)) { buried++; continue; }   // buried ruins: NOT protected → dunes cover them
-                _locationPositions.Add((new Vector2(pos.x, pos.z), extR));
+                var p2 = new Vector2(pos.x, pos.z);
+                _locationPositions.Add((p2, extR));
+                reachByPos[p2] = PrefabModifierReach(GetZoneLocationByHash(zs, hash), hash);
             }
+            SetLocationReach(reachByPos);
             if (buried > 0) Log.LogInfo($"[ProceduralTerrain] {buried} buried-type location(s) excluded from protection.");
             _locationsCached  = true;
             _hotReloadPending = true;
@@ -78,49 +82,51 @@ namespace ProceduralTerrain
             Log.LogInfo($"[ProceduralTerrain] Location cache built: {_locationPositions.Count} location(s) loaded.");
         }
 
-        // Protection radius for a location = max(exteriorRadius, LocProtectR, reach of its own
-        // terrain modifiers). Ties the fully-damped inner radius to what the location actually edits
-        // (level/smooth/paint footprints can extend past m_exteriorRadius), so PT stays out of the
-        // whole edited area, not just the nominal exterior circle.
-        // Main-thread copy of every TerrainModifier's XZ position + radius. Prefetch/rolling workers carve off the main
-        // thread; calling TerrainModifier.GetAllInstances() there crashed in vanilla's in-place sort ("Failed to
-        // compare two elements") when a modifier was destroyed mid-sort, and read transforms off-thread.
-        static volatile (Vector2 pos, float r)[] _tmSnapshot = Array.Empty<(Vector2, float)>();
-        static int _tmSnapFrame = -1;
-        internal static void RefreshTerrainModSnapshot(bool force)
+        // Per-location reach of the location PREFAB's own TerrainModifiers (max over modifiers of |local XZ| + radius),
+        // keyed by location XZ position. Rotation-invariant, so it is the same whether or not the location has spawned.
+        // Replaces the live-scene TerrainModifier scan, which made a zone's first carve (before its locations spawned)
+        // use a smaller protection radius than later carves. Built on the main thread; workers read a swapped-in copy.
+        static volatile Dictionary<Vector2, float> _locReachByPos = new();
+        static readonly Dictionary<int, float> _locReachByType = new();
+
+        internal static float PrefabModifierReach(ZoneSystem.ZoneLocation? zloc, int hash)
         {
-            int f = Time.frameCount;
-            if (!force && f == _tmSnapFrame) return;
-            _tmSnapFrame = f;
-            var mods = TerrainModifier.GetAllInstances();
-            var arr = new List<(Vector2, float)>(mods.Count);
-            for (int i = 0; i < mods.Count; i++)
+            if (zloc == null || hash == 0) return 0f;
+            if (_locReachByType.TryGetValue(hash, out float cached)) return cached;
+            float reach = 0f;
+            int nMods = 0; bool loaded = false;
+            try
             {
-                var tm = mods[i];
-                if (tm == null) continue;
-                var p = tm.transform.position;
-                arr.Add((new Vector2(p.x, p.z), tm.GetRadius()));
+                zloc.m_prefab.Load();
+                var root = zloc.m_prefab.Asset;
+                loaded = root != null;
+                if (root != null)
+                {
+                    var rt = root.transform;
+                    foreach (var tm in root.GetComponentsInChildren<TerrainModifier>(true))
+                    {
+                        nMods++;
+                        Vector3 lp = rt.InverseTransformPoint(tm.transform.position);
+                        float r = Mathf.Sqrt(lp.x * lp.x + lp.z * lp.z) + tm.GetRadius();
+                        if (r > reach) reach = r;
+                    }
+                }
+                zloc.m_prefab.Release();
+                Log.LogInfo($"[PT-locreach] {zloc.m_prefabName}: loaded={loaded} terrainModifiers={nMods} reach={reach:F1} extR={zloc.m_exteriorRadius:F1}");
             }
-            _tmSnapshot = arr.ToArray();
+            catch (Exception e) { Log.LogWarning($"[PT] prefab modifier reach ({zloc.m_prefabName}): {e.Message}"); }
+            _locReachByType[hash] = reach;
+            return reach;
         }
 
+        internal static void SetLocationReach(Dictionary<Vector2, float> byPos) => _locReachByPos = byPos;
+
+        // Protection radius for a location = max(exteriorRadius, LocProtectR, reach of its prefab's terrain modifiers),
+        // so PT stays out of the whole area the location edits, not just the nominal exterior circle.
         static float LocProtectRadius(Vector2 pos, float extR)
         {
             float r = Mathf.Max(extR, LocProtectR);
-            if (System.Threading.Thread.CurrentThread.ManagedThreadId == _mainThreadId) RefreshTerrainModSnapshot(false);
-            var mods = _tmSnapshot;   // worker threads must not touch TerrainModifier (vanilla sorts it in place; Unity objects)
-            for (int i = 0; i < mods.Length; i++)
-            {
-                var (p, mr) = mods[i];
-                float dx = p.x - pos.x, dz = p.y - pos.y;
-                float d = Mathf.Sqrt(dx * dx + dz * dz);
-                // only count modifiers belonging to (overlapping) this location's footprint
-                if (d <= r + mr + 4f)
-                {
-                    float reach = d + mr;
-                    if (reach > r) r = reach;
-                }
-            }
+            if (_locReachByPos.TryGetValue(pos, out float reach) && reach > r) r = reach;
             return r;
         }
 

@@ -43,7 +43,7 @@ namespace ProceduralTerrain
     // prefetch path). Byte-capped (neighborfieldcachemb, 0 = off), oldest-first eviction; cleared on cfg reload.
     static class NeighborFieldCache
     {
-        sealed class Entry { public int extLo, bh, bw; public bool any, any3d; public float[] f = null!; }
+        sealed class Entry { public int extLo, bh, bw, res; public bool any, any3d; public float[] f = null!; }
         static readonly Dictionary<(int, int), Entry> _map = new();
         static readonly LinkedList<(int, int)> _order = new();
         static readonly object _lock = new();
@@ -59,7 +59,7 @@ namespace ProceduralTerrain
             int n = bw * bh * bw;
             long sz = (long)n * 4;
             if (sz > CapBytes) return;
-            var e = new Entry { extLo = extLo, bh = bh, bw = bw, any = any, any3d = any3d, f = new float[n] };
+            var e = new Entry { extLo = extLo, bh = bh, bw = bw, res = Plugin.ResTag, any = any, any3d = any3d, f = new float[n] };
             Array.Copy(buf, e.f, n);
             lock (_lock)
             {
@@ -82,7 +82,7 @@ namespace ProceduralTerrain
                 if (!_map.TryGetValue((ox, oz), out e)) return false;
                 _map.Remove((ox, oz)); _order.Remove((ox, oz)); _bytes -= (long)e.f.Length * 4;
             }
-            if (e.extLo != extLo || e.bh != bh || e.bw != bw) return false;
+            if (e.extLo != extLo || e.bh != bh || e.bw != bw || e.res != Plugin.ResTag) return false;   // never hand a coarse field to a full-res carve (or vice versa)
             Array.Copy(e.f, buf, e.f.Length);
             any = e.any; any3d = e.any3d;
             long h = System.Threading.Interlocked.Increment(ref Hits);
@@ -219,8 +219,8 @@ namespace ProceduralTerrain
             // EnsureFixpoint already built this zone's raw field (setup + fill) while checking it as a neighbour →
             // take it and skip both. Nothing after the fill reads setup state except the two mode flags stored with it.
             bool any3dActive = false;
-            // DISABLED in production (_nbrEarlyReuse is pt_nbrcheck-only): skipping setup gave a different field.
-            bool nbReused = _nbrEarlyReuse && heightGrid == null && Plugin._bakeCheckRemaining <= 0 && Plugin._composeDumpSb == null && !_noNbrReuse
+            // pt_nbrcheck proved this matches a fresh carve exactly (3 zones); the earlier mismatch was the island-cap bug.
+            bool nbReused = !_nbrFillOnly && heightGrid == null && Plugin._bakeCheckRemaining <= 0 && Plugin._composeDumpSb == null && !_noNbrReuse
                 && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out anyPipelineActive, out any3dActive);
             bool nbFillReused = false;
             if (nbReused)
@@ -252,12 +252,27 @@ namespace ProceduralTerrain
             else
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
             _phFill = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_captureField && _capStepHashes != null)
+            {
+                _capStepHashes.Add(("fill-heights", _capHHash));
+                ulong lh = 14695981039346656037UL; var lsb = new System.Text.StringBuilder();
+                foreach (var (lp, lr) in nearbyLocs)
+                {
+                    foreach (float f in new[] { lp.x, lp.y, lr }) { lh ^= (uint)BitConverter.SingleToInt32Bits(f); lh *= 1099511628211UL; }
+                    lsb.Append($"({lp.x:F0},{lp.y:F0})r={lr:F1} ");
+                }
+                _capStepHashes.Add(("loc-radii", lh));
+                _capLocsStr = lsb.Length == 0 ? "none" : lsb.ToString().TrimEnd();
+                _capStepHashes.Add(("modeparams", HashModeArrays(_cb.bkModeParams, cw4 * cw4)));
+                _capStepHashes.Add(("fill", HashF(buf, bw * bh * bw)));
+            }
             _lastCarveNbReused = nbReused || nbFillReused;
 
             int blurPasses = BlurPassesFor(cw4, anyPipelineActive, out var blurProf);
 
             BlurField(buf, tmp, orig, bw, bh, blurPasses, blurProf);
             _phBlur = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_captureField && _capStepHashes != null) _capStepHashes.Add(("blur", HashF(buf, bw * bh * bw)));
             if (_captureField)
             {
                 int n = bw * bh * bw; var sol = new bool[n];
@@ -305,119 +320,38 @@ namespace ProceduralTerrain
                     if (cz < bw-1) { ni = idx + 1;         if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
                 }
 
-                bool ungNX = false, ungPX = false, ungNZ = false, ungPZ = false;
-                for (int cy = 0; cy < bh; cy++)
-                for (int cz = 0; cz < bw; cz++)
-                {
-                    int iNX = terNegX25 * stride_x + cy * bw + cz;
-                    int iPX = terPosX25 * stride_x + cy * bw + cz;
-                    if (!ungNX && buf[iNX] < 0f && !_cb.visitedBuf[iNX]) ungNX = true;
-                    if (!ungPX && buf[iPX] < 0f && !_cb.visitedBuf[iPX]) ungPX = true;
-                }
-                for (int cy = 0; cy < bh; cy++)
-                for (int cx = 0; cx < bw; cx++)
-                {
-                    int iNZ = cx * stride_x + cy * bw + terNegZ25;
-                    int iPZ = cx * stride_x + cy * bw + terPosZ25;
-                    if (!ungNZ && buf[iNZ] < 0f && !_cb.visitedBuf[iNZ]) ungNZ = true;
-                    if (!ungPZ && buf[iPZ] < 0f && !_cb.visitedBuf[iPZ]) ungPZ = true;
-                }
+                // Region labels: THIS zone's own face data — a pure function of buf (no neighbour input), so every
+                // computation of it agrees. visitedBuf = solid grounded inside this zone's own field (flood above).
+                if (_cb.percolVisited == null || _cb.percolVisited.Length < islandBufSize) _cb.percolVisited = new bool[islandBufSize];
+                var ac = LabelFaces(buf, _cb.visitedBuf, _cb.percolVisited, _cb.islandQueue, bw, bh, stride_x, terNegX25, terPosX25, terNegZ25, terPosZ25, extLo);
+                PutZoneFace((ox, oz), ac);
 
-                bool needsFullPass = ungNX || ungPX || ungNZ || ungPZ;
+                bool needsFullPass = ac.nLabels > 2;   // some ungrounded solid touches a face → resolve across zones
                 if (needsFullPass)
                 {
-                    EnsureFixpoint(ox, oz, width, ungNX, ungPX, ungNZ, ungPZ);
-
-                    Array.Clear(_cb.visitedBuf, 0, islandBufSize);
-                    qHead = 0; qTail = 0;
-
-                    for (int cx = 0; cx < bw; cx++)
-                    for (int cz = 0; cz < bw; cz++)
+                    var groundedLabel = ResolveGrounding(ox, oz, width, ac);
+                    // Neighbour face computations run on this thread and reuse visitedBuf/islandQueue → redo the
+                    // local flood, then add back the face regions that are grounded through neighbours.
+                    GroundFlood(buf, _cb.visitedBuf, _cb.islandQueue, bw, bh, stride_x, out qTail);
+                    qHead = qTail;   // grounded flood already done; only the newly seeded regions need flooding
+                    ushort[][] faceArr = { ac.negX, ac.posX, ac.negZ, ac.posZ };
+                    for (int f = 0; f < 4; f++)
                     {
-                        int idx = cx * stride_x + cz;
-                        if (buf[idx] < 0f && !_cb.visitedBuf[idx])
-                        { _cb.visitedBuf[idx] = true; _cb.islandQueue[qTail++] = idx; }
-                    }
-
-                    void SeedFromCache(bool[]? nFace, int nExtLo, int nBh, int nBw,
-                                       int ourCx, bool xFace)
-                    {
-                        if (nFace == null) return;
-                        for (int cperp = 0; cperp < bw; cperp++)
+                        var arr = faceArr[f];
                         for (int cy = 0; cy < bh; cy++)
+                        for (int cp = 0; cp < bw; cp++)
                         {
-                            int worldY = extLo + cy;
-                            int ncy    = worldY - nExtLo;
-                            if (ncy < 0 || ncy >= nBh) continue;
-                            int nIdx = ncy * nBw + cperp;
-                            if (nIdx >= nFace.Length || !nFace[nIdx]) continue;
-                            int bufIdx = xFace
-                                ? ourCx * stride_x + cy * bw + cperp
-                                : cperp * stride_x + cy * bw + ourCx;
+                            int lab = arr[cy * bw + cp];
+                            if (lab < 2 || !groundedLabel[lab]) continue;
+                            int bufIdx = f == 0 ? terNegX25 * stride_x + cy * bw + cp
+                                       : f == 1 ? terPosX25 * stride_x + cy * bw + cp
+                                       : f == 2 ? cp * stride_x + cy * bw + terNegZ25
+                                       :          cp * stride_x + cy * bw + terPosZ25;
                             if (buf[bufIdx] < 0f && !_cb.visitedBuf[bufIdx])
                             { _cb.visitedBuf[bufIdx] = true; _cb.islandQueue[qTail++] = bufIdx; }
                         }
                     }
-
-                    if (_zoneFaceCache.TryGetValue((ox - width, oz), out var negXC25))
-                        SeedFromCache(negXC25.posX, negXC25.extLo, negXC25.bh, negXC25.bw, terNegX25, true);
-                    if (_zoneFaceCache.TryGetValue((ox + width, oz), out var posXC25))
-                        SeedFromCache(posXC25.negX, posXC25.extLo, posXC25.bh, posXC25.bw, terPosX25, true);
-                    if (_zoneFaceCache.TryGetValue((ox, oz - width), out var negZC25))
-                        SeedFromCache(negZC25.posZ, negZC25.extLo, negZC25.bh, negZC25.bw, terNegZ25, false);
-                    if (_zoneFaceCache.TryGetValue((ox, oz + width), out var posZC25))
-                        SeedFromCache(posZC25.negZ, posZC25.extLo, posZC25.bh, posZC25.bw, terPosZ25, false);
-
-                    while (qHead < qTail)
-                    {
-                        int idx = _cb.islandQueue[qHead++];
-                        int cx  = idx / stride_x;
-                        int rem = idx % stride_x;
-                        int cy  = rem / bw;
-                        int cz  = rem % bw;
-                        int ni;
-                        if (cx > 0)    { ni = idx - stride_x; if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                        if (cx < bw-1) { ni = idx + stride_x; if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                        if (cy > 0)    { ni = idx - bw;        if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                        if (cy < bh-1) { ni = idx + bw;        if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                        if (cz > 0)    { ni = idx - 1;         if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                        if (cz < bw-1) { ni = idx + 1;         if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                    }
-                }
-
-                {
-                    int faceSz25 = bh * bw;
-                    var ac = new ZoneFaceCache {
-                        extLo = extLo, bh = bh, bw = bw,
-                        negX    = new bool[faceSz25], posX    = new bool[faceSz25],
-                        negZ    = new bool[faceSz25], posZ    = new bool[faceSz25],
-                        negXAir = new bool[faceSz25], posXAir = new bool[faceSz25],
-                        negZAir = new bool[faceSz25], posZAir = new bool[faceSz25],
-                        percol      = new bool[4, 4],
-                        percolValid = false,
-                    };
-                    for (int cy = 0; cy < bh; cy++)
-                    for (int cz = 0; cz < bw; cz++)
-                    {
-                        int fIdx = cy * bw + cz;
-                        ac.negX[fIdx] = _cb.visitedBuf[terNegX25 * stride_x + cy * bw + cz];
-                        ac.posX[fIdx] = _cb.visitedBuf[terPosX25 * stride_x + cy * bw + cz];
-                    }
-                    for (int cy = 0; cy < bh; cy++)
-                    for (int cx = 0; cx < bw; cx++)
-                    {
-                        int fIdx = cy * bw + cx;
-                        ac.negZ[fIdx] = _cb.visitedBuf[cx * stride_x + cy * bw + terNegZ25];
-                        ac.posZ[fIdx] = _cb.visitedBuf[cx * stride_x + cy * bw + terPosZ25];
-                    }
-                    // Compute THIS zone's percol from the RAW composed field (buf is still pre-island/pre-pocket
-                    // here) and cache it with percolValid=true — so a neighbour's EnsureFixpoint reuses it instead
-                    // of recomposing the whole field (the big bake redundancy). exclude=null (vacuous, see helper).
-                    int pvSz = bw * bh * bw;
-                    if (_cb.percolVisited == null || _cb.percolVisited.Length < pvSz) _cb.percolVisited = new bool[pvSz];
-                    ac.percol      = ComputePercolFaces(buf, null, _cb.percolVisited, _cb.islandQueue!, bw, bh, stride_x, terNegX25, terPosX25, terNegZ25, terPosZ25);
-                    ac.percolValid = true;
-                    PutZoneFace((ox, oz), ac);
+                    FloodSolid(buf, _cb.visitedBuf, _cb.islandQueue, bw, bh, stride_x, qHead, ref qTail);
                 }
 
                 int removed = 0;
@@ -813,9 +747,40 @@ namespace ProceduralTerrain
         [ThreadStatic] static List<(string label, double ms)>? _setupMarks;
         [ThreadStatic] static long _setupMarkT;
         [ThreadStatic] static string? _setupTopStr;
-        static void SetupMarkReset() { (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); }
+        // pt_nbrcheck: hash of the running coarse field after every setup step (only while _captureField), so two carves
+        // can be compared step by step and the first divergent step named.
+        [ThreadStatic] internal static List<(string label, ulong hash)>? _capStepHashes;
+        [ThreadStatic] static int _runLen;
+        [ThreadStatic] static bool _runHashOn;
+        [ThreadStatic] static ulong _capHHash;
+        [ThreadStatic] internal static string? _capLocsStr;
+        static ulong HashF(float[] a, int n)
+        {
+            ulong h = 14695981039346656037UL;
+            for (int i = 0; i < n && i < a.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(a[i]); h *= 1099511628211UL; }
+            return h;
+        }
+        static ulong HashModeArrays(float[][][]? m, int n)   // only the cells this carve uses (arrays are grow-only, tails stale)
+        {
+            ulong h = 14695981039346656037UL;
+            if (m == null) return h;
+            foreach (var mode in m) if (mode != null) foreach (var p in mode) if (p != null)
+                for (int i = 0; i < n && i < p.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(p[i]); h *= 1099511628211UL; }
+            return h;
+        }
+        static void SetupMarkReset() { (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
         static void SetupMark(string label)
         {
+            if (_captureField)
+            {
+                if (label == "runinit") _runHashOn = true;
+                if (_runHashOn && _runSDF != null && _runLen > 0 && _runLen <= _runSDF.Length)
+                {
+                    ulong h = 14695981039346656037UL;
+                    for (int i = 0; i < _runLen; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(_runSDF[i]); h *= 1099511628211UL; }
+                    (_capStepHashes ??= new List<(string, ulong)>()).Add((label, h));
+                }
+            }
             long t = System.Diagnostics.Stopwatch.GetTimestamp();
             _setupMarks?.Add((label, (t - _setupMarkT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
             _setupMarkT = t;
@@ -841,75 +806,104 @@ namespace ProceduralTerrain
         };
 
         internal static long _nbrWhyEvicted, _nbrWhyBaked, _nbrWhyNew;
-        static void EnsureFixpoint(int ox, int oz, int w,
-                                   bool ungNX, bool ungPX, bool ungNZ, bool ungPZ)
+
+        // A neighbour's own face labels: cached, or computed now (single-flight with other bake workers).
+        static ZoneFaceCache? GetZoneFaces(int ox, int oz, int zox, int zoz, int w, float s, WorldGenerator wg, ref int computed)
         {
+            int res = ResTag;
+            if (_zoneFaceCache.TryGetValue((zox, zoz), out var nc) && nc.percolValid && nc.res == res) return nc;
+            bool claimedN = false;
+            if (_rollCapturing && WaitForZoneFace((zox, zoz), out claimedN) &&
+                _zoneFaceCache.TryGetValue((zox, zoz), out nc) && nc.percolValid && nc.res == res) return nc;
+            bool capWas = _captureField; _captureField = false;   // pt_nbrcheck: neighbour setups aren't this carve's steps
+            string why = _zoneFaceEverValid.ContainsKey((zox, zoz)) ? "evicted" : HasBakedZone(zox, zoz) ? "baked" : "new";
+            System.Threading.Interlocked.Increment(ref why == "evicted" ? ref _nbrWhyEvicted : ref why == "baked" ? ref _nbrWhyBaked : ref _nbrWhyNew);
+            try
+            {
+                var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
+                var r = ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
+                computed++;
+                Log.LogInfo($"[PT-nbr] ({ox},{oz}) rebuilt neighbour ({zox},{zoz}): {why}  (totals evicted={_nbrWhyEvicted} baked={_nbrWhyBaked} new={_nbrWhyNew}; nbrfield {NeighborFieldCache.Count} fields {NeighborFieldCache.Bytes >> 20}MB)");
+                return r;
+            }
+            finally { _captureField = capWas; if (claimedN) ReleaseZone((zox, zoz)); }
+        }
+
+        // Which of this zone's ungrounded face regions are grounded THROUGH neighbours: union-find over
+        // (zone, region) nodes, joined wherever solid touches solid across a shared face, for every zone within
+        // _islandRadius zones (Chebyshev) of this one. Each zone's labels depend only on its own field, and the
+        // result is the connectivity closure inside the radius — so it doesn't depend on carve order or on what
+        // happens to be cached. Beyond the radius counts as not grounded, every time.
+        static bool[] ResolveGrounding(int ox, int oz, int w, ZoneFaceCache self)
+        {
+            var result = new bool[self.nLabels];
             float s  = _scale ?? 1f;
             var   wg = WorldGenerator.instance;
-            if (wg == null) return;
-            int FixpointMaxZones = _fixpointMaxZones;
-
-            var worklist = new Queue<(int ox, int oz, int inFace)>();
-            var seen     = new HashSet<(int, int)> { (ox, oz) };
+            if (wg == null) return result;
+            int R = _islandRadius;
             int computed = 0;
             _lastFixpointHops = 0;
 
-            bool[] ungFlags = { ungNX, ungPX, ungNZ, ungPZ };
-            for (int f = 0; f < 4; f++)
+            var ids    = new Dictionary<(int, int, int), int>();
+            var parent = new List<int> { 0 };   // node 0 = GROUND
+            int Find(int a) { while (parent[a] != a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; }
+            void Union(int a, int b) { a = Find(a); b = Find(b); if (a != b) { if (a < b) parent[b] = a; else parent[a] = b; } }
+            var queue = new Queue<(int, int, int)>();
+            int Id(int zx, int zz, int lab, bool enqueue)
             {
-                if (!ungFlags[f]) continue;
-                var (dx, dz, inF) = FaceHops[f];
-                int nox = ox + dx * w, noz = oz + dz * w;
-                if (seen.Add((nox, noz))) worklist.Enqueue((nox, noz, inF));
+                if (lab == 1) return 0;
+                if (ids.TryGetValue((zx, zz, lab), out int id)) return id;
+                id = parent.Count; parent.Add(id); ids[(zx, zz, lab)] = id;
+                if (enqueue) queue.Enqueue((zx, zz, lab));
+                return id;
             }
+            var zones = new Dictionary<(int, int), ZoneFaceCache?> { [(ox, oz)] = self };
 
-            while (worklist.Count > 0)
+            for (int lab = 2; lab < self.nLabels; lab++) Id(ox, oz, lab, true);
+
+            while (queue.Count > 0)
             {
-                if (computed >= FixpointMaxZones)
+                var (zx, zz, lab) = queue.Dequeue();
+                var Z = zones[(zx, zz)]!.Value;
+                int me = ids[(zx, zz, lab)];
+                for (int f = 0; f < 4; f++)
                 {
-                    System.Threading.Interlocked.Increment(ref _fixpointHitCapCalls);
-                    Log.LogWarning($"[ProceduralTerrain] EnsureFixpoint ({ox},{oz}): hit cap ({FixpointMaxZones}), {worklist.Count} zones skipped");
-                    break;
-                }
-
-                var (zox, zoz, inFace) = worklist.Dequeue();
-                bool claimedN = false;
-
-                if ((!_zoneFaceCache.TryGetValue((zox, zoz), out var existingNc) || !existingNc.percolValid)
-                    && !(_rollCapturing && WaitForZoneFace((zox, zoz), out claimedN)))
-                {
-                    // Why does this neighbour need a rebuild? evicted = we had its faces this session; baked = in the
-                    // bake from an earlier session (faces aren't stored); new = never carved.
-                    string why = _zoneFaceEverValid.ContainsKey((zox, zoz)) ? "evicted" : HasBakedZone(zox, zoz) ? "baked" : "new";
-                    System.Threading.Interlocked.Increment(ref why == "evicted" ? ref _nbrWhyEvicted : ref why == "baked" ? ref _nbrWhyBaked : ref _nbrWhyNew);
-                    try
+                    var (dx, dz, inF) = FaceHops[f];
+                    int nx = zx + dx * w, nz = zz + dz * w;
+                    if (Math.Max(Math.Abs(nx - ox), Math.Abs(nz - oz)) > R * w) continue;   // outside radius
+                    ushort[] arr = f == 0 ? Z.negX : f == 1 ? Z.posX : f == 2 ? Z.negZ : Z.posZ;
+                    if (Array.IndexOf(arr, (ushort)lab) < 0) continue;
+                    if (!zones.TryGetValue((nx, nz), out var Nopt))
                     {
-                        var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
-                        ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
-                        computed++;
-                        Log.LogInfo($"[PT-nbr] ({ox},{oz}) rebuilt neighbour ({zox},{zoz}): {why}  (totals evicted={_nbrWhyEvicted} baked={_nbrWhyBaked} new={_nbrWhyNew}; nbrfield {NeighborFieldCache.Count} fields {NeighborFieldCache.Bytes >> 20}MB)");
+                        Nopt = GetZoneFaces(ox, oz, nx, nz, w, s, wg, ref computed);
+                        zones[(nx, nz)] = Nopt;
                     }
-                    finally { if (claimedN) ReleaseZone((zox, zoz)); }
-                }
-
-                if (!_zoneFaceCache.TryGetValue((zox, zoz), out var nc)) continue;
-
-                for (int toFace = 0; toFace < 4; toFace++)
-                {
-                    if (toFace == inFace) continue;
-                    if (!nc.percol[inFace, toFace]) continue;
-                    var (dx, dz, neighborInFace) = FaceHops[toFace];
-                    int nnox = zox + dx * w, nnoz = zoz + dz * w;
-                    if (seen.Add((nnox, nnoz))) worklist.Enqueue((nnox, nnoz, neighborInFace));
+                    if (Nopt == null) continue;
+                    var N = Nopt.Value;
+                    ushort[] narr = inF == 0 ? N.negX : inF == 1 ? N.posX : inF == 2 ? N.negZ : N.posZ;
+                    for (int cy = 0; cy < Z.bh; cy++)
+                    {
+                        int ncy = Z.extLo + cy - N.extLo;
+                        if (ncy < 0 || ncy >= N.bh) continue;
+                        for (int cp = 0; cp < Z.bw && cp < N.bw; cp++)
+                        {
+                            if (arr[cy * Z.bw + cp] != lab) continue;
+                            int m = narr[ncy * N.bw + cp];
+                            if (m == 0) continue;
+                            Union(me, Id(nx, nz, m, true));
+                        }
+                    }
                 }
             }
+
+            int g = 0;
+            for (int lab = 2; lab < self.nLabels; lab++)
+                if (Find(ids[(ox, oz, lab)]) == Find(0)) { result[lab] = true; g++; }
 
             _lastFixpointHops = computed;
-            if (computed > 0)
-            {
-                System.Threading.Interlocked.Add(ref _fixpointNeighborsComputed, computed);
-                Log.LogInfo($"[ProceduralTerrain] EnsureFixpoint ({ox},{oz}): {computed} neighbor zone(s) computed");
-            }
+            if (computed > 0) System.Threading.Interlocked.Add(ref _fixpointNeighborsComputed, computed);
+            Log.LogInfo($"[PT-island] ({ox},{oz}) R={R}: {self.nLabels - 2} face region(s), {g} grounded via neighbours; {zones.Count - 1} zone(s) visited, {computed} computed, {ids.Count} regions");
+            return result;
         }
 
         // ── Raw-field steps shared by Carve and ComputeZoneFaceCache (one definition → the two can't drift) ──
@@ -1070,7 +1064,7 @@ namespace ProceduralTerrain
             }
         }
 
-        static void ComputeZoneFaceCache(int ox, int oz, int w, int yLo, int yHi)
+        static ZoneFaceCache ComputeZoneFaceCache(int ox, int oz, int w, int yLo, int yHi)
         {
             int overlap = _overlap;
             float s  = _scale ?? 1f;
@@ -1113,225 +1107,92 @@ namespace ProceduralTerrain
 
             int stX   = bhZ * bwZ;
             int bufSz2 = bwZ * bhZ * bwZ;
-            if (_cb.visitedBuf  == null || _cb.visitedBuf.Length  < bufSz2) _cb.visitedBuf  = new bool[bufSz2];
-            if (_cb.islandQueue == null || _cb.islandQueue.Length < bufSz2) _cb.islandQueue = new int[bufSz2];
-            Array.Clear(_cb.visitedBuf, 0, bufSz2);
-            int qHead = 0, qTail = 0;
-
-            for (int cx = 0; cx < bwZ; cx++)
-            for (int cz = 0; cz < bwZ; cz++)
-            {
-                int idx = cx * stX + cz;
-                if (buf[idx] < 0f && !_cb.visitedBuf[idx])
-                { _cb.visitedBuf[idx] = true; _cb.islandQueue[qTail++] = idx; }
-            }
-
-            void SeedFromNeighborFace(bool[]? nFace, int nExtLo, int nBh, int nBw,
-                                      int ourCx, bool iterateCz)
-            {
-                if (nFace == null) return;
-                int maxCperp = iterateCz ? bwZ : bwZ;
-                for (int cperp = 0; cperp < maxCperp; cperp++)
-                for (int cy = 0; cy < bhZ; cy++)
-                {
-                    int worldY = extLo + cy;
-                    int ncy    = worldY - nExtLo;
-                    if (ncy < 0 || ncy >= nBh) continue;
-                    int nIdx = ncy * nBw + cperp;
-                    if (nIdx >= nFace.Length || !nFace[nIdx]) continue;
-                    int bufIdx = iterateCz
-                        ? ourCx * stX + cy * bwZ + cperp
-                        : cperp * stX + cy * bwZ + ourCx;
-                    if (buf[bufIdx] < 0f && !_cb.visitedBuf[bufIdx])
-                    { _cb.visitedBuf[bufIdx] = true; _cb.islandQueue[qTail++] = bufIdx; }
-                }
-            }
-
-            int terNegX = overlap;
-            int terPosX = overlap + w - 1;
-            int terNegZ = overlap;
-            int terPosZ = overlap + w - 1;
-
-            if (_zoneFaceCache.TryGetValue((ox - w, oz), out var negXN))
-                SeedFromNeighborFace(negXN.posX, negXN.extLo, negXN.bh, negXN.bw, terNegX, true);
-            if (_zoneFaceCache.TryGetValue((ox + w, oz), out var posXN))
-                SeedFromNeighborFace(posXN.negX, posXN.extLo, posXN.bh, posXN.bw, terPosX, true);
-            if (_zoneFaceCache.TryGetValue((ox, oz - w), out var negZN))
-                SeedFromNeighborFace(negZN.posZ, negZN.extLo, negZN.bh, negZN.bw, terNegZ, false);
-            if (_zoneFaceCache.TryGetValue((ox, oz + w), out var posZN))
-                SeedFromNeighborFace(posZN.negZ, posZN.extLo, posZN.bh, posZN.bw, terPosZ, false);
-
-            while (qHead < qTail)
-            {
-                int idx = _cb.islandQueue[qHead++];
-                int cx  = idx / stX;
-                int rem = idx % stX;
-                int cy  = rem / bwZ;
-                int cz  = rem % bwZ;
-                int ni;
-                if (cx > 0)     { ni = idx - stX;  if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cx < bwZ-1) { ni = idx + stX;  if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cy > 0)     { ni = idx - bwZ;  if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cy < bhZ-1) { ni = idx + bwZ;  if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cz > 0)     { ni = idx - 1;    if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cz < bwZ-1) { ni = idx + 1;    if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-            }
-
-            int faceSz = bhZ * bwZ;
-            var cache  = new ZoneFaceCache {
-                extLo = extLo, bh = bhZ, bw = bwZ,
-                negX    = new bool[faceSz], posX    = new bool[faceSz],
-                negZ    = new bool[faceSz], posZ    = new bool[faceSz],
-                negXAir = new bool[faceSz], posXAir = new bool[faceSz],
-                negZAir = new bool[faceSz], posZAir = new bool[faceSz],
-            };
-            for (int cy = 0; cy < bhZ; cy++)
-            for (int cz = 0; cz < bwZ; cz++)
-            {
-                int fIdx = cy * bwZ + cz;
-                cache.negX[fIdx] = _cb.visitedBuf[terNegX * stX + cy * bwZ + cz];
-                cache.posX[fIdx] = _cb.visitedBuf[terPosX * stX + cy * bwZ + cz];
-            }
-            for (int cy = 0; cy < bhZ; cy++)
-            for (int cx = 0; cx < bwZ; cx++)
-            {
-                int fIdx = cy * bwZ + cx;
-                cache.negZ[fIdx] = _cb.visitedBuf[cx * stX + cy * bwZ + terNegZ];
-                cache.posZ[fIdx] = _cb.visitedBuf[cx * stX + cy * bwZ + terPosZ];
-            }
-
-            Array.Clear(_cb.visitedBuf, 0, bufSz2);
-            qHead = 0; qTail = 0;
-
-            void TryEnqueueAirSeed(int idx) {
-                if (!_cb.visitedBuf[idx] && buf[idx] >= 0f)
-                { _cb.visitedBuf[idx] = true; _cb.islandQueue![qTail++] = idx; }
-            }
-
-            for (int cx = 0; cx < bwZ; cx++)
-            for (int cz = 0; cz < bwZ; cz++)
-                TryEnqueueAirSeed(cx * stX + (bhZ - 1) * bwZ + cz);
-            for (int cy = 0; cy < bhZ; cy++)
-            for (int cz = 0; cz < bwZ; cz++)
-            {
-                TryEnqueueAirSeed(0          * stX + cy * bwZ + cz);
-                TryEnqueueAirSeed((bwZ - 1)  * stX + cy * bwZ + cz);
-            }
-            for (int cx = 0; cx < bwZ; cx++)
-            for (int cy = 0; cy < bhZ; cy++)
-            {
-                TryEnqueueAirSeed(cx * stX + cy * bwZ + 0);
-                TryEnqueueAirSeed(cx * stX + cy * bwZ + (bwZ - 1));
-            }
-
-            while (qHead < qTail)
-            {
-                int idx = _cb.islandQueue[qHead++];
-                int cx  = idx / stX;
-                int rem = idx % stX;
-                int cy  = rem / bwZ;
-                int cz  = rem % bwZ;
-                int ni;
-                if (cx > 0)     { ni = idx - stX;  if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cx < bwZ-1) { ni = idx + stX;  if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cy > 0)     { ni = idx - bwZ;  if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cy < bhZ-1) { ni = idx + bwZ;  if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cz > 0)     { ni = idx - 1;    if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-                if (cz < bwZ-1) { ni = idx + 1;    if (!_cb.visitedBuf[ni] && buf[ni] >= 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
-            }
-
-            for (int cy = 0; cy < bhZ; cy++)
-            for (int cz = 0; cz < bwZ; cz++)
-            {
-                int fIdx = cy * bwZ + cz;
-                cache.negXAir[fIdx] = _cb.visitedBuf[terNegX * stX + cy * bwZ + cz];
-                cache.posXAir[fIdx] = _cb.visitedBuf[terPosX * stX + cy * bwZ + cz];
-            }
-            for (int cy = 0; cy < bhZ; cy++)
-            for (int cx = 0; cx < bwZ; cx++)
-            {
-                int fIdx = cy * bwZ + cx;
-                cache.negZAir[fIdx] = _cb.visitedBuf[cx * stX + cy * bwZ + terNegZ];
-                cache.posZAir[fIdx] = _cb.visitedBuf[cx * stX + cy * bwZ + terPosZ];
-            }
-
+            if (_cb.visitedBuf    == null || _cb.visitedBuf.Length    < bufSz2) _cb.visitedBuf    = new bool[bufSz2];
+            if (_cb.islandQueue   == null || _cb.islandQueue.Length   < bufSz2) _cb.islandQueue   = new int[bufSz2];
             if (_cb.percolVisited == null || _cb.percolVisited.Length < bufSz2) _cb.percolVisited = new bool[bufSz2];
-            // exclude = the air-connected set, preserving this method's original behaviour exactly (the exclusion
-            // only ever matches air, so it's a no-op for the solid flood — see ComputePercolFaces).
-            cache.percol      = ComputePercolFaces(buf, _cb.visitedBuf, _cb.percolVisited, _cb.islandQueue!, bwZ, bhZ, stX, terNegX, terPosX, terNegZ, terPosZ);
-            cache.percolValid = true;
-
+            GroundFlood(buf, _cb.visitedBuf, _cb.islandQueue, bwZ, bhZ, stX, out _);
+            int terNegX = overlap, terPosX = overlap + w - 1, terNegZ = overlap, terPosZ = overlap + w - 1;
+            // Own data only (no neighbour seeding): identical to what this zone's own carve stores.
+            var cache = LabelFaces(buf, _cb.visitedBuf, _cb.percolVisited, _cb.islandQueue, bwZ, bhZ, stX, terNegX, terPosX, terNegZ, terPosZ, extLo);
             PutZoneFace((ox, oz), cache);
+            return cache;
         }
 
-        // Solid-body face-connectivity (percolation): for each of the 4 side faces, flood the SOLID (buf<0) and
-        // record which other faces it reaches. `exclude` (if non-null) blocks voxels — ComputeZoneFaceCache passes
-        // its air-connected set to preserve its exact behaviour, the primary carve passes null. Either way the
-        // exclusion only matches AIR (the flood only ever touches solid), so it's a no-op and the result is a pure
-        // function of `buf`. Must be fed the RAW composed field (pre-island/pre-pocket removal) in both callers.
-        static bool[,] ComputePercolFaces(float[] buf, bool[]? exclude, bool[] percolVisited, int[] queue,
-            int bwD, int bhD, int stX, int terNegX, int terPosX, int terNegZ, int terPosZ)
+        // Solid flood from the bottom layer: visited = solid grounded inside this field. qTail = voxels reached.
+        static void GroundFlood(float[] buf, bool[] visited, int[] queue, int bw, int bh, int stX, out int qTail)
         {
-            var percol = new bool[4, 4];
-            int n = bwD * bhD * bwD;
-            for (int fromFace = 0; fromFace < 4; fromFace++)
+            Array.Clear(visited, 0, bw * bh * bw);
+            qTail = 0;
+            for (int cx = 0; cx < bw; cx++)
+            for (int cz = 0; cz < bw; cz++)
             {
-                Array.Clear(percolVisited, 0, n);
-                int qHead = 0, qTail = 0;
-                bool hitNX = false, hitPX = false, hitNZ = false, hitPZ = false;
-                int facesLeft = 3;
-
-                if (fromFace <= 1)
-                {
-                    int fCx = fromFace == 0 ? terNegX : terPosX;
-                    for (int cy = 0; cy < bhD; cy++)
-                    for (int cz = terNegZ; cz <= terPosZ; cz++)
-                    {
-                        int idx = fCx * stX + cy * bwD + cz;
-                        if (buf[idx] < 0f && (exclude == null || !exclude[idx]) && !percolVisited[idx])
-                        { percolVisited[idx] = true; queue[qTail++] = idx; }
-                    }
-                }
-                else
-                {
-                    int fCz = fromFace == 2 ? terNegZ : terPosZ;
-                    for (int cy = 0; cy < bhD; cy++)
-                    for (int cx = terNegX; cx <= terPosX; cx++)
-                    {
-                        int idx = cx * stX + cy * bwD + fCz;
-                        if (buf[idx] < 0f && (exclude == null || !exclude[idx]) && !percolVisited[idx])
-                        { percolVisited[idx] = true; queue[qTail++] = idx; }
-                    }
-                }
-
-                while (qHead < qTail && facesLeft > 0)
-                {
-                    int idx = queue[qHead++];
-                    int pcx = idx / stX;
-                    int rem = idx % stX;
-                    int pcy = rem / bwD;
-                    int pcz = rem % bwD;
-
-                    if (pcx == terNegX && fromFace != 0 && !hitNX) { hitNX = true; facesLeft--; }
-                    if (pcx == terPosX && fromFace != 1 && !hitPX) { hitPX = true; facesLeft--; }
-                    if (pcz == terNegZ && fromFace != 2 && !hitNZ) { hitNZ = true; facesLeft--; }
-                    if (pcz == terPosZ && fromFace != 3 && !hitPZ) { hitPZ = true; facesLeft--; }
-
-                    int ni;
-                    if (pcx > terNegX) { ni = idx - stX; if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                    if (pcx < terPosX) { ni = idx + stX; if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                    if (pcy > 0)       { ni = idx - bwD; if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                    if (pcy < bhD-1)   { ni = idx + bwD; if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                    if (pcz > terNegZ) { ni = idx - 1;   if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                    if (pcz < terPosZ) { ni = idx + 1;   if (!percolVisited[ni] && buf[ni] < 0f && (exclude == null || !exclude[ni])) { percolVisited[ni] = true; queue[qTail++] = ni; } }
-                }
-
-                percol[fromFace, 0] = hitNX;
-                percol[fromFace, 1] = hitPX;
-                percol[fromFace, 2] = hitNZ;
-                percol[fromFace, 3] = hitPZ;
+                int idx = cx * stX + cz;
+                if (buf[idx] < 0f && !visited[idx]) { visited[idx] = true; queue[qTail++] = idx; }
             }
-            return percol;
+            FloodSolid(buf, visited, queue, bw, bh, stX, 0, ref qTail);
+        }
+
+        static void FloodSolid(float[] buf, bool[] visited, int[] queue, int bw, int bh, int stX, int qHead, ref int qTail)
+        {
+            while (qHead < qTail)
+            {
+                int idx = queue[qHead++];
+                int cx = idx / stX, rem = idx % stX, cy = rem / bw, cz = rem % bw, ni;
+                if (cx > 0)    { ni = idx - stX; if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+                if (cx < bw-1) { ni = idx + stX; if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+                if (cy > 0)    { ni = idx - bw;  if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+                if (cy < bh-1) { ni = idx + bw;  if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+                if (cz > 0)    { ni = idx - 1;   if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+                if (cz < bw-1) { ni = idx + 1;   if (!visited[ni] && buf[ni] < 0f) { visited[ni] = true; queue[qTail++] = ni; } }
+            }
+        }
+
+        // Region labels for the 4 territory faces of one zone, from its own field only. Face arrays [bh*bw]
+        // (index cy*bw + perpendicular coord, full buffer width): 0 = air, 1 = solid grounded within this field,
+        // >=2 = an ungrounded solid region (same id = connected inside this field). `grounded` = GroundFlood result.
+        static ZoneFaceCache LabelFaces(float[] buf, bool[] grounded, bool[] seen, int[] queue, int bw, int bh, int stX,
+                                        int tNX, int tPX, int tNZ, int tPZ, int extLo)
+        {
+            int fsz = bh * bw;
+            var c = new ZoneFaceCache {
+                extLo = extLo, bh = bh, bw = bw,
+                negX = new ushort[fsz], posX = new ushort[fsz], negZ = new ushort[fsz], posZ = new ushort[fsz],
+                percolValid = true, res = ResTag,
+            };
+            Array.Clear(seen, 0, bw * bh * bw);
+            int next = 2;
+            for (int f = 0; f < 4; f++)
+            for (int cy = 0; cy < bh; cy++)
+            for (int cp = 0; cp < bw; cp++)
+            {
+                int idx = f == 0 ? tNX * stX + cy * bw + cp
+                        : f == 1 ? tPX * stX + cy * bw + cp
+                        : f == 2 ? cp * stX + cy * bw + tNZ
+                        :          cp * stX + cy * bw + tPZ;
+                if (buf[idx] >= 0f) continue;
+                if (grounded[idx]) { (f == 0 ? c.negX : f == 1 ? c.posX : f == 2 ? c.negZ : c.posZ)[cy * bw + cp] = 1; continue; }
+                if (seen[idx]) continue;
+                ushort lab = (ushort)Math.Min(next++, ushort.MaxValue);   // >65534 regions: the rest share one id (deterministic)
+                int qHead = 0, qTail = 0;
+                seen[idx] = true; queue[qTail++] = idx;
+                while (qHead < qTail)
+                {
+                    int v = queue[qHead++];
+                    int vx = v / stX, rem = v % stX, vy = rem / bw, vz = rem % bw, ni;
+                    if (vx == tNX) c.negX[vy * bw + vz] = lab;
+                    if (vx == tPX) c.posX[vy * bw + vz] = lab;
+                    if (vz == tNZ) c.negZ[vy * bw + vx] = lab;
+                    if (vz == tPZ) c.posZ[vy * bw + vx] = lab;
+                    if (vx > 0)    { ni = v - stX; if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                    if (vx < bw-1) { ni = v + stX; if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                    if (vy > 0)    { ni = v - bw;  if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                    if (vy < bh-1) { ni = v + bw;  if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                    if (vz > 0)    { ni = v - 1;   if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                    if (vz < bw-1) { ni = v + 1;   if (!seen[ni] && buf[ni] < 0f && !grounded[ni]) { seen[ni] = true; queue[qTail++] = ni; } }
+                }
+            }
+            c.nLabels = Math.Min(next, (int)ushort.MaxValue + 1);
+            return c;
         }
 
         // ── Placement height ──────────────────────────────────────────────────────────
@@ -1611,6 +1472,7 @@ namespace ProceduralTerrain
                 int ch = (bh + cvY - 1) / cvY + 1;              // coarse-Y levels (Y cell = cvY voxels), +1 guard
                 int cellCount = cw4 * cw4;
                 if (_runSDF     == null || _runSDF.Length     < cellCount * ch) _runSDF     = new float[cellCount * ch];
+                _runLen = cellCount * ch;
                 if (_composeInH == null || _composeInH.Length < cellCount)
                 { _composeInH = new float[cellCount]; _composeInGX = new float[cellCount]; _composeInGZ = new float[cellCount]; _composeInGMag = new float[cellCount]; }
                 if (_composeHCell == null || _composeHCell.Length < cellCount)
@@ -3556,7 +3418,9 @@ namespace ProceduralTerrain
                         if (!_parallelBakeActive) _heightCache[hKey] = h;
                     }
                 }
-                if (!Plugin._canvasInjection) h = HeightmapMode.ApplyAll(h, worldX, worldZ, wg);   // canvas off → compose heightmap modes here; canvas on → already in context.Heights (GetBiomeHeight)
+                if (!Plugin._canvasInjection) h = HeightmapMode.ApplyAll(h, worldX, worldZ, wg);
+                if (_captureField) { _capHHash ^= (uint)BitConverter.SingleToInt32Bits(h); _capHHash *= 1099511628211UL; }   // pt_nbrcheck: ground heights the fill used
+                // (canvas off → compose heightmap modes here; canvas on → already in context.Heights (GetBiomeHeight)
                 float locFac     = 1f;
                 float locSuppress = 0f, locDomeTop = 1e9f;   // dome over the location (1e9 = full column / off)
                 RiverColumn(worldX, worldZ, wg, out float riverSuppress, out float riverDomeTop);   // per-column strength + dome top; band applied per-voxel below

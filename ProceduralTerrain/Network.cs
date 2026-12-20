@@ -141,6 +141,7 @@ namespace ProceduralTerrain
             _locationPositions.Clear();
             var zs = ZoneSystem.instance;
             int rebuilt = 0, noType = 0;
+            var reachByPos = new Dictionary<Vector2, float>();
             ClearClientLocationInstances();   // start fresh (client's registry is server-fed)
             for (int i = 0; i < count; i++)
             {
@@ -149,10 +150,12 @@ namespace ProceduralTerrain
                 var zloc = (zs != null && hash != 0) ? GetZoneLocationByHash(zs, hash) : null;
                 float extR = zloc != null ? zloc.m_exteriorRadius : 0f;
                 _locationPositions.Add((new Vector2(pos.x, pos.z), extR));
+                reachByPos[new Vector2(pos.x, pos.z)] = PrefabModifierReach(zloc, hash);
                 // Rebuild the client's m_locationInstances so the groundwork extractor (which reads that registry)
                 // works client-side. Rotation is recomputed deterministically from seed+pos, so pos+type suffices.
                 if (zloc != null) { if (AddClientLocationInstance(zs!, zloc, pos)) rebuilt++; } else noType++;
             }
+            SetLocationReach(reachByPos);
             if (_locationPositions.Count > 0)
             {
                 _locationsCached  = true;

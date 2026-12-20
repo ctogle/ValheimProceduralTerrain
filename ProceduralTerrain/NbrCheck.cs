@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace ProceduralTerrain
 {
@@ -34,22 +35,40 @@ namespace ProceduralTerrain
                     string key = $"{ox},{oz}";
                     _sdfCache.TryGetValue(key, out var savedSdf);
 
+                    List<(string label, ulong hash)>? lastSteps = null; string? lastLocs = null;
                     float[] Run(int kind, out bool reused, out double ms)   // 0 fresh, 1 fill-only reuse, 2 early reuse
                     {
                         NeighborFieldCache.Remove(ox, oz);
                         if (kind != 0) ComputeZoneFaceCache(ox, oz, W, yLo, yHi);   // what EnsureFixpoint does for a neighbour
-                        _noNbrReuse = kind == 0; _nbrEarlyReuse = kind == 2; _capField = null;
+                        _noNbrReuse = kind == 0; _nbrEarlyReuse = kind == 2; _nbrFillOnly = kind == 1; _capField = null;
                         long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                         try { Carve(null, ox, oz, W, yLo, yHi); }
-                        finally { _noNbrReuse = false; _nbrEarlyReuse = false; NeighborFieldCache.Remove(ox, oz); }
+                        finally { _noNbrReuse = false; _nbrEarlyReuse = false; _nbrFillOnly = false; NeighborFieldCache.Remove(ox, oz); }
+                        lastSteps = _capStepHashes == null ? null : new List<(string, ulong)>(_capStepHashes);
+                        lastLocs = _capLocsStr;
                         ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                         reused = _lastCarveNbReused;
                         return _capField;
                     }
-                    var F1 = Run(0, out _, out var m1);
+                    var F1 = Run(0, out _, out var m1); var stepsF1 = lastSteps; var locsF1 = lastLocs;
                     var RF = Run(1, out var rf, out var m2);
                     var RE = Run(2, out var re, out var m3);
-                    var F2 = Run(0, out _, out var m4);
+                    var F2 = Run(0, out _, out var m4); var stepsF2 = lastSteps;
+                    Log.LogInfo($"[PT-nbrcheck] ({ox},{oz}) location radii F1: {locsF1}");
+                    Log.LogInfo($"[PT-nbrcheck] ({ox},{oz}) location radii F2: {lastLocs}");
+                    {
+                        string sd;
+                        if (stepsF1 == null || stepsF2 == null) sd = "n/a";
+                        else
+                        {
+                            int nS = Math.Min(stepsF1.Count, stepsF2.Count), first = -1;
+                            for (int q = 0; q < nS; q++) if (stepsF1[q].label != stepsF2[q].label || stepsF1[q].hash != stepsF2[q].hash) { first = q; break; }
+                            if (first < 0 && stepsF1.Count == stepsF2.Count) sd = $"all {nS} setup steps SAME";
+                            else if (first < 0) sd = $"step count differs ({stepsF1.Count} vs {stepsF2.Count})";
+                            else sd = $"FIRST DIVERGENT step #{first}: F1='{stepsF1[first].label}' F2='{stepsF2[first].label}' (previous: '{(first > 0 ? stepsF1[first - 1].label : "-")}'); F1 steps=[{string.Join(" ", stepsF1.ConvertAll(x => x.label))}]";
+                        }
+                        Log.LogInfo($"[PT-nbrcheck] ({ox},{oz}) setup steps F1 vs F2: {sd}");
+                    }
 
                     // Bisect "first carve differs": (a) a fresh carve on a brand-new thread (all [ThreadStatic] scratch
                     // zeroed, global caches warm); (b) on this thread, clear one global cache group, then carve fresh.

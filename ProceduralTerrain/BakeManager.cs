@@ -79,7 +79,7 @@ namespace ProceduralTerrain
             sb.Append("G:")
               .Append(_corridorGraph ? 1 : 0).Append(',').Append(_corridorSteiner.ToString("R", ci)).Append(',').Append(_corridorClearance.ToString("R", ci)).Append(',')
               .Append(_islandRemoval ? 1 : 0).Append(',').Append(_pocketRemoval ? 1 : 0).Append(',').Append(_overlap).Append(',').Append(_fieldDepthLo.ToString("R", ci)).Append(',')
-              .Append(_biomeBlendRadius.ToString("R", ci)).Append(',').Append(_biomeBlendSmooth ? 1 : 0).Append(',').Append(_transitionBlurPasses).Append(',').Append(_fixpointMaxZones).Append(',')
+              .Append(_biomeBlendRadius.ToString("R", ci)).Append(',').Append(_biomeBlendSmooth ? 1 : 0).Append(',').Append(_transitionBlurPasses).Append(',').Append("ir").Append(_islandRadius).Append(",lp2,")
               .Append(_coastFade.ToString("R", ci)).Append(',').Append(_coastStrength.ToString("R", ci)).Append(',')
               .Append(_riverProtect.ToString("R", ci)).Append(',').Append(_riverCore.ToString("R", ci)).Append(',').Append(_riverEdge.ToString("R", ci)).Append(',').Append(_riverDomeHeight.ToString("R", ci)).Append(',').Append(_riverBandFade.ToString("R", ci)).Append(',')
               .Append(_blendMode).Append(',').Append(_composeMode).Append(',').Append(_eikonal ? 1 : 0).Append(',')
