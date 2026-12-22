@@ -3290,6 +3290,7 @@ namespace ProceduralTerrain
             if (pool == null || pool.Length < 8) return h;
             if (!_biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp)) return h;
             var pipe = _pipeline;
+            float h0 = h; IsotropicFormation.Column col = default; bool haveCol = false; string colBlend = "";
             for (int k = 0; k < pipe.Length; k++)
             {
                 if (!(pipe[k] is IsotropicFormation iso)) continue;
@@ -3299,11 +3300,48 @@ namespace ProceduralTerrain
                 if (P == null || P.Length < 20) continue;
                 if (P[0] <= 0f) continue;
                 // Same column evaluation as the generator (IsotropicFormation.BakeColumn); take its TOPMOST crossing.
-                h = IsotropicFormation.TopSurface(IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius));
+                col = IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius); haveCol = true; colBlend = iso.Blend;
+                float top = IsotropicFormation.TopSurface(col);
+                // Compose like the carve does (running field = y - h0, then the mode's blend op): "min" = SDF union
+                // (solid where either is) → topmost solid = max(base, formation); "max" = intersection → min of the two.
+                h = colBlend == "min" ? Mathf.Max(h0, top) : colBlend == "max" ? Mathf.Min(h0, top) : top;
+            }
+            // RIVER PROTECTION, as the carve applies it (FillPhase1): bufVal = base + (combined - base) * riverFac(y),
+            // riverFac = 1 - suppress * DomeBandFactor(y, domeTop, bandFade), base = y - h0. Find that field's top crossing.
+            if (haveCol && col.active)
+            {
+                RiverColumn(wx, wz, wg, out float rs, out float rdt);
+                if (rs > 0f) h = RiverTopSurface(col, colBlend, h0, h, rs, rdt);
             }
             // canvas on → heightmap modes are already in GroundHeight (m_baseHeights = patched GetBiomeHeight); canvas
             // off → compose them here. Either way ComposedSurfaceHeight = vanilla + caldera + isoform, no double.
             return Plugin._canvasInjection ? h : HeightmapMode.ApplyAll(h, wx, wz, wg);
+        }
+
+        // Top crossing of base + (formation - base) * riverFac(y), scanning down from above both surfaces.
+        static float RiverTopSurface(IsotropicFormation.Column c, string blend, float h0, float hIso, float rs, float rdt)
+        {
+            float fade = Plugin._riverBandFade;
+            float F(float y)
+            {
+                float b = y - h0, f = IsotropicFormation.Field(c, y);
+                float comb = blend == "min" ? Mathf.Min(b, f) : blend == "max" ? Mathf.Max(b, f) : f;
+                return b + (comb - b) * (1f - rs * DomeBandFactor(y, rdt, fade));
+            }
+            float hi = Mathf.Max(hIso, h0) + 4f, lo = Mathf.Min(hIso, h0) - 4f;
+            float prevY = hi, prev = F(hi);
+            for (float y = hi - 0.5f; y >= lo; y -= 0.5f)
+            {
+                float f = F(y);
+                if (prev > 0f && f <= 0f)
+                {
+                    float a = y, b2 = prevY;   // a solid, b2 air
+                    for (int j = 0; j < 12; j++) { float m = (a + b2) * 0.5f; if (F(m) <= 0f) a = m; else b2 = m; }
+                    return (a + b2) * 0.5f;
+                }
+                prev = f; prevY = y;
+            }
+            return h0;
         }
 
         // Fast path for zones with NO active modes (vanilla / Ocean / any unmodified biome): fill buf with the
@@ -3340,6 +3378,31 @@ namespace ProceduralTerrain
         // 2D (GetRiverWeight), so we fake a 3D vault: the protection shell rises highest over the channel centre
         // (weight≈1) and tapers to the waterline at the banks → an arch/dome cross-section instead of a flat slab
         // with shelves. The per-voxel band factor then fades protection out above that per-column dome top.
+        // Top crossing of base + (formation - base) * riverFac(y), scanning down from above both surfaces.
+        // DEBUG (pt_surfcmp): every sign crossing of the composed isoform column, top-down, over [h0-80, h0+80],
+        // plus the dominant biome of the 8 neighbours at 32m (is this point near a biome edge the carve blends?).
+        internal static string ComposedColumnDiag(float wx, float wz, WorldGenerator wg)
+        {
+            var sb = new System.Text.StringBuilder();
+            float h0 = GroundHeight(wx, wz, wg);
+            sb.Append($"h0={h0:F1}");
+            if (_noisePool != null && _biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp))
+                foreach (var m in _pipeline)
+                {
+                    if (!(m is IsotropicFormation iso)) continue;
+                    int mi = m.PipelineIndex; if (mi < 0 || mi >= bp.Length) continue;
+                    var P = bp[mi]; if (P == null || P.Length < 20 || P[0] <= 0f) continue;
+                    var c = IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius);
+                    sb.Append($" iso[{mi}] active={c.active} top={IsotropicFormation.TopSurface(c):F1} x=");
+                    float prev = IsotropicFormation.Field(c, h0 + 80f);
+                    for (float y = h0 + 79.5f; y >= h0 - 80f; y -= 0.5f)
+                    { float f = IsotropicFormation.Field(c, y); if ((prev > 0f) != (f > 0f)) sb.Append($"{(f > 0f ? "^" : "v")}{y:F1} "); prev = f; }
+                }
+            sb.Append(" nb=");
+            for (int k = 0; k < 8; k++) { float a = k * Mathf.PI / 4f; sb.Append(wg.GetBiome(wx + 32f * Mathf.Cos(a), wz + 32f * Mathf.Sin(a))).Append(','); }
+            return sb.ToString();
+        }
+        internal static void RiverColumnPublic(float x, float z, WorldGenerator? wg, out float suppress, out float domeTop) => RiverColumn(x, z, wg, out suppress, out domeTop);
         static void RiverColumn(float worldX, float worldZ, WorldGenerator? wg, out float suppress, out float domeTop)
         {
             suppress = 0f; domeTop = RiverWaterLevel;
@@ -3982,22 +4045,21 @@ namespace ProceduralTerrain
         {
             var wg = WorldGenerator.instance;
             if (wg == null) return;
-            // BURIED RUINS: a configured set of location types land on the RAW VANILLA surface (below any heightmap
-            // feature). Combined with their exclusion from protection, the dunes then pile over them → buried. Read
-            // vanilla under the canvas guard (GetBiomeHeight postfix early-outs → pre-PT height). Pure placement.
-            if (location != null && Plugin._buriedLocHashes.Count > 0
-                && Plugin._buriedLocHashes.Contains(StringExtensionMethods.GetStableHashCode(location.m_prefabName)))
-            {
-                bool wasIn = Plugin._inCanvas; Plugin._inCanvas = true;
-                try { pos.y = wg.GetHeight(pos.x, pos.z); }
-                finally { Plugin._inCanvas = wasIn; }
-                return;
-            }
             if (!Plugin._conformLocations) return;                   // off → pure vanilla Y (XZ never changes either way)
-            // Conform the prefab onto the composed macro surface (UP and DOWN — so a ruin drops INTO a caldera bowl).
-            // Use ComposedSurfaceHeight (exact, per-point, seam-accurate) — NOT ComposedSurfaceSample, which steps up
-            // toward the dominant biome at seams and floated pads high ("looked terrible"). Matches the groundwork re-base.
-            pos.y = Plugin.ComposedSurfaceHeight(pos.x, pos.z, wg);
+            // Conform the prefab onto the composed top surface (UP and DOWN — so a ruin drops INTO a caldera bowl), minus
+            // its bury depth ([Location] bury; 0 for unlisted types). ComposedSurfaceHeight (exact, per-point,
+            // seam-accurate) — NOT ComposedSurfaceSample, which steps up toward the dominant biome at seams.
+            float bury = location != null && Plugin._buryByHash.Count > 0
+                ? Plugin.BuryDepth(StringExtensionMethods.GetStableHashCode(location.m_prefabName), pos) : 0f;
+            // Surface source, best first: the BAKE's top crossing (the real carved field, what FarLands uses) → this
+            // zone's live carve surface → ComposedSurfaceHeight (approximate: measured 1-13 m off, usually high).
+            string src;
+            float top;
+            if (Plugin.TryGetBakeSurfaceY(pos.x, pos.z, out top)) src = "bake";
+            else if (Plugin.TrySampleSurfaceY(pos.x, pos.z, out top)) src = "live";
+            else { top = Plugin.ComposedSurfaceHeight(pos.x, pos.z, wg); src = "composed"; }
+            pos.y = top - bury;
+            Plugin.Log.LogInfo($"[PT-locplace] {location?.m_prefabName} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} src={src}{(bury > 0f ? $" bury={bury:F1}" : "")}");
         }
     }
 

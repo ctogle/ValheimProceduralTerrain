@@ -2503,6 +2503,7 @@ namespace ProceduralTerrain
                 args.Context?.AddString($"[PT] grass spread = {(ClutterProf.Spread ? "on" : "off")}");
                 Log.LogInfo($"[PT-clutter] spread = {ClutterProf.Spread}");
             });
+            new Terminal.ConsoleCommand("pt_surfcmp", "pt_surfcmp [radius=300] [step=8] — composed surface vs bake top surface (per biome) + nearby locations' Y vs each surface; results in the log", args => SurfaceCompare.Run(args));
             new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; results in the log", args =>
             {
                 float sec = 30f;

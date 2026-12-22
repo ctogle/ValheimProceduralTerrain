@@ -16,9 +16,19 @@ namespace ProceduralTerrain
     {
         internal static float LocFadeR = 20f; // MIN fade band (m) outside the exterior radius — vanilla→PT blend; actual = max(this, extR*2) via LocFade ([Location] locFadeDist)
 
-        // BURIED RUINS: location TYPE hashes (GetStableHashCode of m_prefabName) that land on the VANILLA base height
-        // and are kept OUT of protection, so a heightmap feature (dunes) buries them. Pure placement — no mode convention.
-        internal static readonly HashSet<int> _buriedLocHashes = new();
+        // BURY ([Location] bury = Type:depth[-depthMax][:pocket], ...). A listed type lands at top surface - depth
+        // (depth rolled per instance from its position when a range is given) instead of on the surface, and is kept
+        // OUT of protection. pocket (m of air above the buried floor) is parsed but NOT applied yet. Empty = off.
+        internal static readonly Dictionary<int, (float lo, float hi, float pocket)> _buryByHash = new();
+        internal static readonly HashSet<int> _buriedLocHashes = new();   // = _buryByHash keys (protection / network filter)
+        internal static float BuryDepth(int hash, Vector3 pos)
+        {
+            if (!_buryByHash.TryGetValue(hash, out var b)) return 0f;
+            if (b.hi <= b.lo) return b.lo;
+            uint h = unchecked((uint)(Mathf.RoundToInt(pos.x) * 73856093) ^ (uint)(Mathf.RoundToInt(pos.z) * 19349663) ^ (uint)hash);
+            h ^= h >> 13; h *= 0x5bd1e995; h ^= h >> 15;
+            return b.lo + (b.hi - b.lo) * (h / (float)uint.MaxValue);
+        }
 
         // ── Location cache ────────────────────────────────────────────────────────
         static List<(Vector3 pos, float extR, int hash)> ReadLocationInstances()

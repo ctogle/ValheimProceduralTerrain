@@ -104,14 +104,26 @@ namespace ProceduralTerrain
                             LocProtectR = Mathf.Max(0f, lmr);
                         else if (k == "conformlocations")
                             _conformLocations = !(v == "0" || v == "off" || v == "false");
-                        else if (k == "burytypes")   // BURIED RUINS: these location types land on the VANILLA base height
-                        {                            // (below the dunes) and are excluded from protection → dunes bury them.
-                            _buriedLocHashes.Clear();
-                            foreach (var name in v.Split(','))
+                        else if (k == "burytypes")
+                            Log.LogWarning("[ProceduralTerrain] [Location] buryTypes is replaced by bury = Type:depth[-max][:pocket] — ignored (nothing buried).");
+                        else if (k == "bury")
+                        {
+                            _buryByHash.Clear(); _buriedLocHashes.Clear();
+                            foreach (var raw in v.Split(','))
                             {
-                                var n = name.Trim();
-                                if (n.Length > 0) _buriedLocHashes.Add(StringExtensionMethods.GetStableHashCode(n));
+                                var parts = raw.Trim().Split(':');
+                                if (parts.Length < 2 || parts[0].Trim().Length == 0) continue;
+                                var dr = parts[1].Split('-');
+                                if (!float.TryParse(dr[0], System.Globalization.NumberStyles.Float, inv, out float lo)) continue;
+                                float hi = lo;
+                                if (dr.Length > 1 && !float.TryParse(dr[1], System.Globalization.NumberStyles.Float, inv, out hi)) hi = lo;
+                                float pocket = 0f;
+                                if (parts.Length > 2) float.TryParse(parts[2], System.Globalization.NumberStyles.Float, inv, out pocket);
+                                int hsh = StringExtensionMethods.GetStableHashCode(parts[0].Trim());
+                                _buryByHash[hsh] = (lo, Mathf.Max(lo, hi), pocket);
+                                _buriedLocHashes.Add(hsh);
                             }
+                            Log.LogInfo($"[ProceduralTerrain] [Location] bury: {_buryByHash.Count} type(s)");
                         }
                     }
                 }

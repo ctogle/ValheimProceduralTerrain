@@ -139,6 +139,10 @@ namespace ProceduralTerrain
             // per-zone) by majority vote over columns — per-column detection flips at the vanilla↔composed midpoint and
             // makes a discontinuity RING at the location edge. One base per zone → no intra-zone flip.
             bool composedBased = false;
+            // The REAL top surface (bake top crossing → this zone's live carve → ComposedSurfaceHeight, which was
+            // measured 1-13 m off). Same source order as SpawnLocationPatch, so pad and location agree.
+            static float Real(float x, float z, WorldGenerator w)
+                => Plugin.TryGetBakeSurfaceY(x, z, out float y) || Plugin.TrySampleSurfaceY(x, z, out y) ? y : Plugin.ComposedSurfaceHeight(x, z, w);
             if (conform)
             {
                 int vanVotes = 0, compVotes = 0;
@@ -146,7 +150,7 @@ namespace ProceduralTerrain
                 for (int ri = 0; ri < width; ri++)
                 {
                     float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
-                    float composed = Plugin.ComposedSurfaceHeight(wx, wz, wg), gwv = gw[ci, ri];
+                    float composed = Real(wx, wz, wg), gwv = gw[ci, ri];
                     if (Math.Abs(gwv - van[ci, ri]) <= Math.Abs(gwv - composed)) vanVotes++; else compVotes++;
                 }
                 composedBased = compVotes > vanVotes;
@@ -162,11 +166,29 @@ namespace ProceduralTerrain
                     // pure location modifier against the zone's base, applied to composed: composed-based → pad=gw (no
                     // double); vanilla-based → pad=composed+modifier (lifted onto the macro surface).
                     float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
-                    float composed = Plugin.ComposedSurfaceHeight(wx, wz, wg);
+                    float composed = Real(wx, wz, wg);
                     float modifier = gwv - (composedBased ? composed : vanilla);
                     bool isPad = Math.Abs(modifier) > 0.05f;
                     ovr[idx] = isPad;
-                    h[idx]   = isPad ? composed + modifier : gwv;
+                    if (!isPad) { h[idx] = gwv; continue; }
+                    // Vanilla flattening BLENDS the base toward the location's Y (gw = lerp(base, target, w)), and the
+                    // location now sits on the real surface, so target = Real(location centre). Recover w and blend the
+                    // REAL surface toward target by the same amount: inside the pad = exactly the location's Y, edges
+                    // fade into PT. (Adding the raw modifier to the real surface counted the lift twice: measured
+                    // +1-2.6 m around the spawn temple.) No nearby location / degenerate target → old additive rule.
+                    float pb = composedBased ? composed : vanilla;
+                    float target = float.NaN, bestD = float.MaxValue;
+                    foreach (var (lp, extR) in Plugin._locationPositions)
+                    {
+                        float dx = lp.x - wx, dz = lp.y - wz, d = dx * dx + dz * dz, reach = extR * 2f + Plugin.LocFadeR;
+                        if (d < bestD && d <= reach * reach) { bestD = d; target = Real(lp.x, lp.y, wg); }
+                    }
+                    if (!float.IsNaN(target) && Math.Abs(target - pb) > 0.25f)
+                    {
+                        float w = Mathf.Clamp01((gwv - pb) / (target - pb));
+                        h[idx] = composed + (target - composed) * w;
+                    }
+                    else h[idx] = composed + modifier;
                 }
                 else
                 {
