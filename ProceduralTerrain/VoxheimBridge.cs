@@ -256,6 +256,7 @@ namespace ProceduralTerrain
             int _gc0 = GC.CollectionCount(0), _gc1 = GC.CollectionCount(1), _gc2 = GC.CollectionCount(2);
             bool _genThisZone = !haveCache;
             double carveMs = 0, gwMs = 0;
+            double lcMs = 0, ybMs = 0, cvMs = 0;   // carveMs = lcMs + ybMs + cvMs (+ ~0 between them)
 
             // Carve/read a PURELY PROCEDURAL baseline — identical for baked and live. Carve internally
             // serves a bake HIT (PopulateSparseFromBake) or carves live; either way the result has NO
@@ -273,8 +274,15 @@ namespace ProceduralTerrain
                     // Build the location cache / corridor graph BEFORE computing bounds — the caldera's site seeding
                     // needs it, and Carve only builds it later (inside Carve), so the FIRST zones would otherwise see
                     // no caldera here, under-size the extent, then clip once the column loop carves the caldera.
+                    long _tlc = System.Diagnostics.Stopwatch.GetTimestamp();
                     Plugin.BuildLocationCache();
-                    var (ptLo, ptHi) = Plugin.ComputeYBoundsPublic(ox, oz, width, context.Heights.Scale, wgb);
+                    long _tyb = System.Diagnostics.Stopwatch.GetTimestamp();
+                    int ptLo, ptHi;
+                    if (Plugin.WillServeFromBake(ox, oz, width, out ptLo, out ptHi)) Plugin._ybSplit = "skipped(bake)";
+                    else (ptLo, ptHi) = Plugin.ComputeYBoundsPublic(ox, oz, width, context.Heights.Scale, wgb);
+                    long _tyb1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    lcMs = (_tyb - _tlc) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    ybMs = (_tyb1 - _tyb) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     // No union with Voxheim's scan any more: Carve builds the field on PT's canonical range (same as
                     // the bake). Outside it the bake/serve continuation applies (solid below, air above).
                     scanLo = ptLo; scanHi = ptHi;
@@ -283,8 +291,10 @@ namespace ProceduralTerrain
                 // context.Heights (= m_heights: base + TerrainModifiers + sometimes PT's own surface write, depending on
                 // whether vanilla Regenerate ran since) made live ≠ baked and could stack isoform on PT's own surface.
                 // Modifier pads are handled by the groundwork overlay below, on both paths.
+                long _tcv = System.Diagnostics.Stopwatch.GetTimestamp();
                 try { Plugin.Carve(null, ox, oz, width, scanLo, scanHi, context.Heights.Scale, null, context.Floor.Y); }
                 catch (Exception e) { Plugin.Log.LogError($"[PT] Carve ({ox},{oz}): {e.Message}"); return; }
+                cvMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tcv) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 carveMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tc0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 if (carveMs > 3.0) Plugin.Log.LogDebug($"[PT-load] Carve ({ox},{oz}) = {carveMs:F2}ms (live/unbaked)");
                 if (!Plugin._sdfCache.TryGetValue(zoneKey, out c)) return;
@@ -394,7 +404,7 @@ namespace ProceduralTerrain
             // and whether the zone was live-carved (bake miss) vs served from the bake.
             double serveMs = carveMs + gwMs + setMs;
             if (serveMs > 6.0)
-                Plugin.Log.LogInfo($"[PT-serve] zone ({ox},{oz}) = {serveMs:F1}ms  carve={carveMs:F1} gw={gwMs:F1} set={setMs:F1}  live={_genThisZone} gc2+{d2}");
+                Plugin.Log.LogInfo($"[PT-serve] zone ({ox},{oz}) = {serveMs:F1}ms  carve={carveMs:F1}[loccache={lcMs:F1} ybounds={ybMs:F1}({Plugin._ybSplit}) carve={cvMs:F1}({Plugin._carvePreSplit ?? "no bake path"})] gw={gwMs:F1} set={setMs:F1}  live={_genThisZone} src={(_genThisZone ? Plugin._lastCarveSrc : "sdfCache(prefetch)")} gc2+{d2}");
         }
 
         // Write PT's top surface into the zone's vanilla Heightmap.m_heights so 2D consumers inherit it.

@@ -75,9 +75,12 @@ namespace ProceduralTerrain
             pkg.Write(entries.Count);
             // pos + location-type hash. The client re-looks-up the ZoneLocation (for extR + prefab TerrainModifiers)
             // and rebuilds m_locationInstances so its AuthorityHeadlessExtractor can groundwork locations locally.
-            foreach (var (pos, _, hash) in entries) { pkg.Write(pos); pkg.Write(hash); }
+            // extR is SENT, not re-derived: Expand World Data overrides m_exteriorRadius on the server only (its client
+            // sync leaves the client's ZoneLocation at the prefab default — SulfurArch server 20 / client 30), and extR
+            // feeds protection + the corridor-graph input hash, so a re-derived value gave the client a different graph.
+            foreach (var (pos, extR, hash) in entries) { pkg.Write(pos); pkg.Write(hash); pkg.Write(extR); }
             ZRoutedRpc.instance.InvokeRoutedRPC(peerID, "PTLocationList", pkg);
-            Log.LogInfo($"[ProceduralTerrain] Sent {entries.Count} location instances (pos+hash) to peer {peerID}.");
+            Log.LogInfo($"[ProceduralTerrain] Sent {entries.Count} location instances (pos+hash+extR) to peer {peerID}.");
         }
 
         // ── Client-side m_locationInstances rebuild (so the groundwork extractor works off a server-fed registry) ──
@@ -143,25 +146,34 @@ namespace ProceduralTerrain
             int rebuilt = 0, noType = 0;
             var reachByPos = new Dictionary<Vector2, float>();
             ClearClientLocationInstances();   // start fresh (client's registry is server-fed)
+            int buriedRx = 0; var rxTypes = new Dictionary<string, (int kept, int buried)>();
             for (int i = 0; i < count; i++)
             {
                 Vector3 pos  = pkg.ReadVector3();
                 int     hash = pkg.ReadInt();
+                float   extR = pkg.ReadSingle();   // server-authoritative (see SendLocationListToPeer)
                 var zloc = (zs != null && hash != 0) ? GetZoneLocationByHash(zs, hash) : null;
-                float extR = zloc != null ? zloc.m_exteriorRadius : 0f;
+                // Same filter as the server's BuildLocationCache: buried-type locations are not protected and are NOT
+                // corridor-graph sites. Without it the client graph had 475 extra sites (12330 vs 11855) → different
+                // graph hash → different canals from the server's.
+                // the registry mirrors the server's in full (buried included); only protection/graph skip buried types
+                if (zloc != null) { if (AddClientLocationInstance(zs!, zloc, pos)) rebuilt++; } else noType++;
+                if (hash != 0 && _buriedLocHashes.Contains(hash)) { buriedRx++; LocTypeCount(rxTypes, zloc, hash, true); continue; }
+                LocTypeCount(rxTypes, zloc, hash, false);
                 _locationPositions.Add((new Vector2(pos.x, pos.z), extR));
                 reachByPos[new Vector2(pos.x, pos.z)] = PrefabModifierReach(zloc, hash);
                 // Rebuild the client's m_locationInstances so the groundwork extractor (which reads that registry)
                 // works client-side. Rotation is recomputed deterministically from seed+pos, so pos+type suffices.
-                if (zloc != null) { if (AddClientLocationInstance(zs!, zloc, pos)) rebuilt++; } else noType++;
             }
             SetLocationReach(reachByPos);
             if (_locationPositions.Count > 0)
             {
                 _locationsCached  = true;
                 _hotReloadPending = true;
-                WarmCorridorNetworks();   // build the canal corridor network now, off-thread, not on the first canal zone
-                Log.LogInfo($"[ProceduralTerrain] Received {_locationPositions.Count} location instances from server — rebuilt {rebuilt} into m_locationInstances ({noType} unknown type) — scheduling recarve.");
+                ClientStartCorridor();    // own copy if it validates, else the SERVER's (authoritative); zones held until then
+                LogLocTypes("client-rx", rxTypes);
+                Log.LogInfo($"[ProceduralTerrain] Received {count} location instances from server, {buriedRx} buried-type excluded → {_locationPositions.Count} kept.");
+                Log.LogInfo($"[ProceduralTerrain] Received {count} location instances from server — rebuilt {rebuilt} into m_locationInstances ({noType} unknown type) — scheduling recarve.");
             }
             // Server connection confirmed. Auto-download the bake only if opted in — otherwise rolling bake fills
             // locally and the user pulls on demand with pt_download (the RPC transfer is slow for large bakes).
@@ -495,6 +507,7 @@ namespace ProceduralTerrain
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeCancel",  Plugin.RPC_BakeCancel);
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeQuery",   Plugin.RPC_BakeQuery);
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeRequest", Plugin.RPC_BakeRequest);
+                ZRoutedRpc.instance.Register<ZPackage>("PTCorrRequest", Plugin.RPC_CorrRequest);
                 ZRoutedRpc.instance.Register<ZPackage>("PTClearBake",   Plugin.RPC_ClearBake);
                 ZRoutedRpc.instance.Register<ZPackage>("PTListBakes",   Plugin.RPC_ListBakes);
             }
@@ -502,6 +515,8 @@ namespace ProceduralTerrain
             {
                 ZRoutedRpc.instance.Register<ZPackage>("PTCfgSync",       Plugin.RPC_ReceiveCfgSync);
                 ZRoutedRpc.instance.Register<ZPackage>("PTLocationList",  Plugin.RPC_ReceiveLocationList);
+                ZRoutedRpc.instance.Register<ZPackage>("PTCorrBegin",     Plugin.RPC_CorrBegin);
+                ZRoutedRpc.instance.Register<ZPackage>("PTCorrChunk",     Plugin.RPC_CorrChunk);
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeInfo",      Plugin.RPC_BakeInfo);
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeChunk",     Plugin.RPC_BakeChunk);
                 ZRoutedRpc.instance.Register<ZPackage>("PTBakeEnd",       Plugin.RPC_BakeEnd);

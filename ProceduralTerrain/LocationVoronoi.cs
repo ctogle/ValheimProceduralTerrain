@@ -66,7 +66,9 @@ namespace ProceduralTerrain
         }
 
         static readonly object _lock = new object();       // guards _cache/_key reads+writes (cheap, held briefly)
-        static readonly object _buildLock = new object();   // single-flight: only ONE expensive Build runs at a time
+        static readonly object _buildLock = new object();
+        // Load-only mode (this thread): stored copies are used, nothing is built — Get/GetNetwork return null instead.
+        [ThreadStatic] internal static bool NoBuild;   // single-flight: only ONE expensive Build runs at a time
         static CorridorGraph? _cache;
         static (float sp, float cl, int nLoc, int posHash) _key;
 
@@ -91,15 +93,19 @@ namespace ProceduralTerrain
             var k = (steinerSpacing, clearance, locs.Count, posHash);
             lock (_lock) { if (_cache != null && _key.Equals(k)) return _cache; }
 
+            Plugin.WarmStage("graph: waiting for build lock");
             lock (_buildLock)
             {
+                Plugin.WarmStage("graph: in build lock");
                 lock (_lock) { if (_cache != null && _key.Equals(k)) return _cache; }   // re-check: someone built it while we waited
                 string why; lock (_lock) why = _cache == null ? (_key.Equals(default) ? "first/invalidated" : "cleared") : $"key changed from (steiner={_key.Item1} clr={_key.Item2} n={_key.Item3} posHash={_key.Item4})";
                 long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 uint inHash = GraphInputHash(locs, steinerSpacing, clearance);
                 int slot = GraphSlot(steinerSpacing, clearance);
                 CorridorGraph? g = null;
+                Plugin.WarmStage("graph: reading stored copy");
                 var gblob = Plugin.TryReadNetBlob(slot);
+                Plugin.WarmStage("graph: deserializing");
                 if (gblob != null) g = DeserializeGraph(gblob, inHash);
                 {
                     // DIAG: why does the stored graph get rejected? stored hash vs this session's inputs, plus an ORDER-INDEPENDENT
@@ -111,14 +117,18 @@ namespace ProceduralTerrain
                 }
                 string src = "built";
                 if (g != null) { _graphId++; src = "loaded from bake"; }
+                else if (NoBuild) return null;
                 else
                 {
+                    Plugin.WarmStage("graph: building");
                     g = Build(locs, wg, steinerSpacing, clearance);
+                    Plugin.WarmStage("graph: saving");
                     if (gblob != null) why += " [bake copy rejected]";
                     try { Plugin.SaveNetBlob(slot, SerializeGraph(g, inHash)); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridorgraph] serialize failed: {e}"); }
                 }
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 Plugin.Log.LogInfo($"[PT-corridorgraph] {src} #{_graphId} in {ms:F0}ms: steiner={steinerSpacing} clr={clearance} n={locs.Count} posHash={posHash} verts={g.Verts.Length} edges={g.Edges.Length} — {why}\n{(_graphId > 1 ? Environment.StackTrace : "")}");
+                Plugin.NoteCorridorKey(slot);
                 lock (_lock) { _cache = g; _key = k; }
                 return g;
             }
@@ -512,6 +522,7 @@ namespace ProceduralTerrain
                 _ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 Plugin.Log.LogInfo($"[PT-corridornet] loaded {nk:X8} from bake in {_ms:F0}ms (canals={net.Canals.Count} atriums={net.Atriums.Count}) biomeMask={biomeMask}");
             }
+            else if (NoBuild) return null;
             else
             {
             net = BuildNetwork(g, wg, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
@@ -521,6 +532,7 @@ namespace ProceduralTerrain
                 Plugin.Log.LogInfo($"[PT-corridornet] build #{_nb} {_ms:F0}ms (routes={_nbRouteMs:F0} junctions={_nbJuncMs:F0}; {_nbCounts}) biomeMask={biomeMask} waterY={waterY} coverage={coverage} (cached: {_nets.Count + 1}){(blob != null ? " [bake copy rejected]" : "")}");
             try { Plugin.SaveNetBlob(nk, SerializeNetwork(net, gh)); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridornet] serialize failed: {e}"); }
             }
+            Plugin.NoteCorridorKey(nk);
             lock (_netLock)
             {
                 foreach (var old in new List<(int, float, float, float, float, float, float, int)>(_nets.Keys))

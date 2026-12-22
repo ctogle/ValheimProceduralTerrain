@@ -276,8 +276,10 @@ namespace ProceduralTerrain
 
         static void WorkerLoop()
         {
+            PtAlloc.Register(PtAlloc.Cat.Rolling);
             while (_running)
             {
+                PtAlloc.MaybeLogThreadStatics();
                 // Pool downsized live (rollingthreads lowered) → shed excess workers. CAS so exactly the right
                 // number retire even if several wake at once.
                 if (Volatile.Read(ref _activeWorkers) > _desiredWorkers)

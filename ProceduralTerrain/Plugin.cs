@@ -1396,6 +1396,7 @@ namespace ProceduralTerrain
             LoadPlacementConfig();
             var harmony = new Harmony("com.ctogle.procedural_terrain");
             harmony.PatchAll();
+            try { ClutterProf.Install(harmony); } catch (Exception e) { Log.LogWarning($"[PT-clutter] install failed: {e.Message}"); }
 
             RegisterVoxheimGenerator();
             var vizGo = new GameObject("PTDebugVizRenderer");
@@ -2490,6 +2491,24 @@ namespace ProceduralTerrain
                 args.Context?.AddString($"[PT] neighbour-reuse check: {n}x{n} zones around ({cox},{coz}) — background, see log [PT-nbrcheck]");
                 new System.Threading.Thread(() => NbrCheckRun(cox, coz, n)) { IsBackground = true, Name = "PTNbrCheck" }.Start();
             });
+            new Terminal.ConsoleCommand("pt_frameprof", "pt_frameprof [seconds=10] — split frame time into phases and time every MonoBehaviour Update by mod; results in the log", args =>
+            {
+                float sec = 10f;
+                if (args.Length >= 2) float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sec);
+                FrameProf.Start(Mathf.Clamp(sec, 2f, 120f), args.Context);
+            });
+            new Terminal.ConsoleCommand("pt_grassspread", "pt_grassspread [on|off] — rebuild grass reset by ResetGrass one patch per frame instead of all in one frame (default on)", args =>
+            {
+                if (args.Length >= 2) ClutterProf.Spread = args[1] == "on" || args[1] == "1" || args[1] == "true";
+                args.Context?.AddString($"[PT] grass spread = {(ClutterProf.Spread ? "on" : "off")}");
+                Log.LogInfo($"[PT-clutter] spread = {ClutterProf.Spread}");
+            });
+            new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; results in the log", args =>
+            {
+                float sec = 30f;
+                if (args.Length >= 2) float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sec);
+                LoopProf.Start(Mathf.Clamp(sec, 2f, 600f), args.Context);
+            });
             new Terminal.ConsoleCommand("pt_reskin", "pt_reskin [on|off] — auto re-skin loaded zones when their full-res bake lands (default off)", args =>
             {
                 if (args.Length >= 2) _autoReskin = args[1].Equals("on", StringComparison.OrdinalIgnoreCase) || args[1] == "1";
@@ -3076,12 +3095,15 @@ namespace ProceduralTerrain
 
         void Update()
         {
+            DrainMainQueue(); CorridorSyncTick();   // corridor data: server sends to waiting peers / client wait timeout
             // ── FarLands: register our far-terrain height delta once the bake is loaded (self-guards; cheap no-op after) ──
             if (FarLandsBridge.IsPresent && (_bakeData != null || _bakeIndex != null))
                 FarLandsBridge.TryRegister();
 
 
             // ── Frame hitch watchdog (EVERY frame; dominator of a main-thread stall) ──────────────
+            PtAlloc.Book(ref PtAlloc.Main, ref PtAlloc.MainCpu);
+            PtAlloc.SampleHeap(); PtAlloc.MaybeLog();
             {
                 long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (_perfLastTs != 0)
@@ -3124,7 +3146,7 @@ namespace ProceduralTerrain
 
             // Demand-driven carve: the SpawnZone gate (SpawnZonePrefetchGate) requests carves as ZoneSystem
             // asks for zones and makes it retry until ready — no racing ring. Just keep workers alive.
-            if (ZonePrefetcher.Active) ZonePrefetcher.Start();   // idempotent; skipped on dedicated servers
+            if (ZonePrefetcher.Active) ZonePrefetcher.Start();   // idempotent
 
             // Rolling bake: arm once a world/bake context is ready, then follow the player. Idempotent arm.
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }

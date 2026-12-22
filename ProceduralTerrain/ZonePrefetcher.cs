@@ -22,12 +22,14 @@ namespace ProceduralTerrain
 
         internal static bool Enabled   = false;  // cfg [Debug] prefetch
         internal static int  RadiusZones = 4;    // prefetch ring radius in zones around the reference position
-        internal static int  ThreadCount = 0;    // 0 = auto (cores/2, kept well under the bake's cores-1)
+        internal static int  ThreadCount = 0;    // 0 = auto: client min(3, cores-2); dedicated server cores/2 (see Start)
 
-        // A DEDICATED (headless) server must never run the prefetch gate: it holds ZoneSystem.SpawnZone until the
-        // zone is carved, which deadlocks there — and it's redundant now that veg-conform carves its zone on-demand.
-        // So prefetch is auto-disabled on dedicated servers regardless of cfg; local/listen still gets the perf.
-        internal static bool Active => Enabled && !(ZNet.instance != null && ZNet.instance.IsDedicated());
+        // Dedicated servers too (re-enabled 2026-12-20). 50e4d42 had turned it off there ("the gate deadlocks SpawnZone"),
+        // never shown by a log; the failure it describes matches the retry-cap thrash 380cedb fixed (prefetch not loading
+        // the bake → slow live carves → 150-retry cap ran out), and the gate is now time-limited (20s/180s/1200s give-ups)
+        // with dungeon zones excluded. Without it the server carved every vegetation zone ON ITS MAIN THREAD (PlaceVegetation's
+        // on-demand carve) — measured 0.2-11.8s stalls per zone.
+        internal static bool Active => Enabled;
 
         // Valheim's playable world radius is ~10,500m; DUNGEON INTERIORS generate at world-coord ~1,000,000.
         // Those far zones are NOT PT surface terrain — if the gate/prefetcher touches them they flood the FIFO
@@ -53,7 +55,12 @@ namespace ProceduralTerrain
             _running = true;
             // Keep this SMALL: live play needs the main thread (render + Voxheim skin/mesh) responsive. Too many
             // workers starve it → the carves that DO miss the prefetch balloon, and Voxheim's regen stutters.
-            int n = ThreadCount > 0 ? ThreadCount : Math.Max(1, Math.Min(3, Environment.ProcessorCount - 2));
+            // A DEDICATED server has no render/mesh main-thread load and no rolling bake (prefetch is its only background
+            // carver), so auto uses half the cores there; the small cap is for clients.
+            bool dedicated = ZNet.instance != null && ZNet.instance.IsDedicated();
+            int n = ThreadCount > 0 ? ThreadCount
+                  : dedicated ? Math.Max(1, Environment.ProcessorCount / 2)
+                  : Math.Max(1, Math.Min(3, Environment.ProcessorCount - 2));
             _workers = new Thread[n];
             for (int i = 0; i < n; i++)
             {
@@ -61,7 +68,7 @@ namespace ProceduralTerrain
                 _workers[i] = th;
                 th.Start();
             }
-            Plugin.Log.LogInfo($"[PT-prefetch] started {n} worker(s), radius={RadiusZones} zones.");
+            Plugin.Log.LogInfo($"[PT-prefetch] started {n} worker(s) ({(ThreadCount > 0 ? "cfg prefetchthreads" : dedicated ? "auto, dedicated: cores/2" : "auto, client")}; {Environment.ProcessorCount} logical cpus), radius={RadiusZones} zones.");
         }
 
         internal static void Stop()
@@ -90,6 +97,7 @@ namespace ProceduralTerrain
 
         static void WorkerLoop()
         {
+            PtAlloc.Register(PtAlloc.Cat.Prefetch);
             while (_running)
             {
                 (int ox, int oz) z;

@@ -51,6 +51,23 @@ namespace ProceduralTerrain
         // (generated first) looked fine. LocationsGenerated flips true only when that coroutine finishes,
         // which is exactly what the game itself gates on, so it's the authoritative "all locations in"
         // signal — no fixed delay, no count-stability guessing.
+        // Per-type location counts + an order-independent hash of the kept set, so a count change between runs (or
+        // between server and client) names WHICH types changed instead of only a total.
+        internal static void LocTypeCount(Dictionary<string, (int kept, int buried)> d, ZoneSystem.ZoneLocation? zl, int hash, bool buried)
+        {
+            string k = zl?.m_prefabName ?? $"<unknown hash {hash}>";
+            d.TryGetValue(k, out var c);
+            d[k] = buried ? (c.kept, c.buried + 1) : (c.kept + 1, c.buried);
+        }
+        internal static void LogLocTypes(string who, Dictionary<string, (int kept, int buried)> d)
+        {
+            long setHash = 0; foreach (var (p, _) in _locationPositions) setHash += (long)(p.x * 73856093f) ^ (long)(p.y * 19349663f);
+            var parts = new List<string>();
+            foreach (var kv in d.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+                parts.Add(kv.Value.buried > 0 ? $"{kv.Key}={kv.Value.kept}+{kv.Value.buried}buried" : $"{kv.Key}={kv.Value.kept}");
+            Log.LogInfo($"[PT-loctypes] {who}: {d.Count} types, setHash={setHash:X16}: {string.Join(" ", parts)}");
+        }
+
         internal static void BuildLocationCache()
         {
             if (_locationsCached) return;
@@ -66,15 +83,19 @@ namespace ProceduralTerrain
             if (entries.Count == 0) return;
             _locationPositions.Clear();
             int buried = 0;
+            var types = new Dictionary<string, (int kept, int buried)>();
             var reachByPos = new Dictionary<Vector2, float>();
             foreach (var (pos, extR, hash) in entries)
             {
-                if (_buriedLocHashes.Contains(hash)) { buried++; continue; }   // buried ruins: NOT protected → dunes cover them
+                var zl = GetZoneLocationByHash(zs, hash);
+                if (_buriedLocHashes.Contains(hash)) { buried++; LocTypeCount(types, zl, hash, true); continue; }
+                LocTypeCount(types, zl, hash, false);   // buried ruins: NOT protected → dunes cover them
                 var p2 = new Vector2(pos.x, pos.z);
                 _locationPositions.Add((p2, extR));
                 reachByPos[p2] = PrefabModifierReach(GetZoneLocationByHash(zs, hash), hash);
             }
             SetLocationReach(reachByPos);
+            LogLocTypes("server-cache", types);
             if (buried > 0) Log.LogInfo($"[ProceduralTerrain] {buried} buried-type location(s) excluded from protection.");
             _locationsCached  = true;
             _hotReloadPending = true;

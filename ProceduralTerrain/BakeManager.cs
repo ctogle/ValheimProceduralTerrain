@@ -517,9 +517,13 @@ namespace ProceduralTerrain
                     if (first < 0) { cStart[oc] = -1; cLen[oc] = 0; }
                     else { cStart[oc] = first; int len = last - first + 1; cLen[oc] = len; Array.Copy(colV1, first, scratch1, tot, len); tot += len; }
                 }
+                long _tpHyd = System.Diagnostics.Stopwatch.GetTimestamp();
                 var band1 = new sbyte[tot]; Array.Copy(scratch1, 0, band1, 0, tot);
                 PutSdf($"{ox},{oz}", new ZoneField { extLo = extLo, bh = bh, width = owned, colStart = cStart, colLen = cLen, colOff = cOff, band = band1 });
                 PutSurfH((ox, oz), (bw, extLo, s, surfH1));
+                long _tpEnd1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                // contiguous: read(TryGetBakeZone: disk + decompress) + hydrate(column loop) + finalize(band copy + cache put) = total
+                _lastCarveSrc = $"bake1[{(xmode ? "cross" : "samples")} read={MsBetween(_tp0,_tpDec):F1} hydrate={MsBetween(_tpDec,_tpHyd):F1} finalize={MsBetween(_tpHyd,_tpEnd1):F1} total={MsBetween(_tp0,_tpEnd1):F1} bh={bh} owned={owned}]";
                 return true;
             }
 
@@ -678,6 +682,7 @@ namespace ProceduralTerrain
             long _tpEnd = System.Diagnostics.Stopwatch.GetTimestamp();
             double _yi = yInterpTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             double _enc = encodeTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            _lastCarveSrc = $"bake[decode={MsBetween(_tp0,_tpDec):F1} raw={MsBetween(_tpDec,_tpRaw):F1} passX={MsBetween(_tpRaw,_tpX):F1} passZ={MsBetween(_tpX,_tpZ):F1} yrecon={MsBetween(_tpZ,_tpY):F1} finalize={MsBetween(_tpY,_tpEnd):F1} total={MsBetween(_tp0,_tpEnd):F1}]";
             Log.LogDebug($"[PT-serve] ({ox},{oz}) decode={MsBetween(_tp0,_tpDec):F1} raw={MsBetween(_tpDec,_tpRaw):F1} passX={MsBetween(_tpRaw,_tpX):F1} passZ={MsBetween(_tpX,_tpZ):F1} yrecon={MsBetween(_tpZ,_tpY):F1}[yinterp={_yi:F1} encode={_enc:F1}] finalize={MsBetween(_tpY,_tpEnd):F1} total={MsBetween(_tp0,_tpEnd):F1}ms");
             return true;
         }
@@ -1105,7 +1110,10 @@ namespace ProceduralTerrain
         static readonly HashSet<int> _netSlotsWritten = new HashSet<int>();
         static readonly List<(int key, byte[] blob)> _pendingNetBlobs = new List<(int, byte[])>();
 
-        internal static byte[]? TryReadNetBlob(int key)
+        // Bake first, then the world-level sidecar store (CorridorSync.cs) — the server has no bake.
+        internal static byte[]? TryReadNetBlob(int key) => TryReadNetBlobBake(key) ?? CorrStoreRead(key);
+
+        static byte[]? TryReadNetBlobBake(int key)
         {
             EnsureBakeLoaded();
             lock (_bakeStreamLock)
@@ -1130,6 +1138,8 @@ namespace ProceduralTerrain
                 if (_bakeStream != null && _bakeStream.CanWrite && _rollIndex != null) AppendNetLocked(key, blob);
                 else { _pendingNetBlobs.RemoveAll(p => p.key == key); _pendingNetBlobs.Add((key, blob)); }
             }
+            CorrStoreWrite(key, blob);   // always persisted as world data, bake or not
+
         }
 
         // Caller holds _bakeStreamLock and the rolling stream is open.
@@ -1495,6 +1505,7 @@ namespace ProceduralTerrain
         internal static void ResetWorldState()
         {
             RollingBake.Stop();   // flush + join the rolling worker BEFORE CloseBakeStream disposes _bakeStream
+            ResetCorridorSync();
             LoadBiomeConfig();
             _bakePending.Clear();
             _bakeData = null;

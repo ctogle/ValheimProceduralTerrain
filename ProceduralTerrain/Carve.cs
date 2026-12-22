@@ -102,8 +102,12 @@ namespace ProceduralTerrain
             Mathf.Lerp(Mathf.Lerp(a[i00], a[i10], fx), Mathf.Lerp(a[i01], a[i11], fx), fz);
 
         // ── Carve pass ────────────────────────────────────────────────────────────
+        // Which path served the last Carve on this thread (bake decode / live carve / early exit) + its split. Read by
+        // the [PT-serve] line so every slow serve names its source.
+        [ThreadStatic] internal static string? _lastCarveSrc;
         internal static void Carve(object? grid, int ox, int oz, int width, int yLo, int yHi, float gridScale = 0f, Voxheim.Core.HeightGrid? heightGrid = null, int voxelFloorY = int.MinValue)
         {
+            _lastCarveSrc = "exit-before-source";
             float s;
             if (gridScale > 0f)
             {
@@ -123,9 +127,13 @@ namespace ProceduralTerrain
             }
             var   wg = WorldGenerator.instance;
 
+            long _cp0 = System.Diagnostics.Stopwatch.GetTimestamp();
             if (!_bakeLoadAttempted) { _bakeLoadAttempted = true; LoadBakeFile(); }
-
+            long _cp1 = System.Diagnostics.Stopwatch.GetTimestamp();
             BuildLocationCache();
+            long _cp2 = System.Diagnostics.Stopwatch.GetTimestamp();
+            long _cp3 = _cp2, _cp4 = _cp2;
+            _carvePreSplit = null;
 
             float zoneX = (ox + width * 0.5f) * s;
             float zoneZ = (oz + width * 0.5f) * s;
@@ -141,16 +149,20 @@ namespace ProceduralTerrain
             // even for baked zones because it sat above the old early-return).
             if (Plugin._composeDumpSb == null && !_forceFreshCarve   // pt_composedump / pt_rangediff: force a fresh FillPhase1 carve instead of serving the bake
                 && (!_parallelBakeActive || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
-                && TryGetBakeZone(ox, oz, out var bakedE) && bakedE.bw == bwEarly)
+                && TryGetBakeZoneT(ox, oz, out var bakedE, ref _cp3) && bakedE.bw == bwEarly)
             {
                 long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (PopulateSparseFromBake(ox, oz, bwEarly, bakedE.bh, bakedE.extLo, s, voxelFloorY, overlap))
+                bool _popOk = PopulateSparseFromBake(ox, oz, bwEarly, bakedE.bh, bakedE.extLo, s, voxelFloorY, overlap);
+                _cp4 = System.Diagnostics.Stopwatch.GetTimestamp();
+                _carvePreSplit = $"loadbake={TsMs(_cp0, _cp1):F1} loccache={TsMs(_cp1, _cp2):F1} lookup={TsMs(_cp2, _cp3):F1} populate={TsMs(_cp3, _cp4):F1}";
+                if (_popOk)
                 {
                     double fms = (System.Diagnostics.Stopwatch.GetTimestamp() - ft0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     if (fms > 2.0) Log.LogDebug($"[PT-load] baked zone ({ox},{oz}) fused={fms:F2}ms (bh={bakedE.bh})");
                     return;
                 }
             }
+            _lastCarveSrc = "live(no phases line: returned early)";
             if (!_rollCapturing) _liveCarvedZones[(ox, oz)] = 0;   // this zone's live skin is a coarse carve → eligible for re-skin
 
             // +1 guard cell on the far (+x/+z) side: interpolation needs a coarse neighbor past the
@@ -206,6 +218,7 @@ namespace ProceduralTerrain
             // Full end-to-end phase timing (hoisted so the tail — stage/surfH/sparse — which runs outside the
             // !fromBake block is covered too; every segment timed directly, no subtraction).
             long _ph0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            _islandSplit = "island=[n/a]"; _setupMarkSum = 0; _setupNetMs = 0; _netMs = 0; _nbrBuildMs = 0; _nbrWaitMs = 0; _nbrBuilds = 0;
             long _phSetup = _ph0, _phFill = _ph0, _phBlur = _ph0, _phIsland = _ph0, _phPocket = _ph0,
                  _phStage = _ph0, _phSurf = _ph0, _phSparse = _ph0;
             bool anyPipelineActive = false;   // assigned after BakeSdfSetup populates _cb.bkModeParams
@@ -232,7 +245,8 @@ namespace ProceduralTerrain
             {
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
-            _setupTopStr = SetupTop(12);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
+            { double ms = 0; if (_setupMarks != null) foreach (var (_, m) in _setupMarks) ms += m; _setupMarkSum = ms; _setupNetMs = _netMs; }
+            _setupTopStr = SetupTop(20);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
 
             ModeActivity(knownVanilla, out anyPipelineActive, out any3dActive);
             }
@@ -284,6 +298,8 @@ namespace ProceduralTerrain
                 _capEikRunsAtCap = _capEikRuns;
             }
 
+            long _iA = System.Diagnostics.Stopwatch.GetTimestamp(), _iFlood = _iA, _iLabel = _iA, _iResolve = _iA, _iReground = _iA;
+            double _nbB0 = _nbrBuildMs, _nbW0 = _nbrWaitMs;
             if (_islandRemoval && anyPipelineActive) {   // vanilla heightfield has no floating solid → skip the flood
                 int islandBufSize = bw * bh * bw;
                 int stride_x      = bh * bw;
@@ -320,16 +336,19 @@ namespace ProceduralTerrain
                     if (cz < bw-1) { ni = idx + 1;         if (!_cb.visitedBuf[ni] && buf[ni] < 0f) { _cb.visitedBuf[ni] = true; _cb.islandQueue[qTail++] = ni; } }
                 }
 
+                _iFlood = System.Diagnostics.Stopwatch.GetTimestamp();
                 // Region labels: THIS zone's own face data — a pure function of buf (no neighbour input), so every
                 // computation of it agrees. visitedBuf = solid grounded inside this zone's own field (flood above).
                 if (_cb.percolVisited == null || _cb.percolVisited.Length < islandBufSize) _cb.percolVisited = new bool[islandBufSize];
                 var ac = LabelFaces(buf, _cb.visitedBuf, _cb.percolVisited, _cb.islandQueue, bw, bh, stride_x, terNegX25, terPosX25, terNegZ25, terPosZ25, extLo);
                 PutZoneFace((ox, oz), ac);
+                _iLabel = _iResolve = _iReground = System.Diagnostics.Stopwatch.GetTimestamp();
 
                 bool needsFullPass = ac.nLabels > 2;   // some ungrounded solid touches a face → resolve across zones
                 if (needsFullPass)
                 {
                     var groundedLabel = ResolveGrounding(ox, oz, width, ac);
+                    _iResolve = System.Diagnostics.Stopwatch.GetTimestamp();
                     // Neighbour face computations run on this thread and reuse visitedBuf/islandQueue → redo the
                     // local flood, then add back the face regions that are grounded through neighbours.
                     GroundFlood(buf, _cb.visitedBuf, _cb.islandQueue, bw, bh, stride_x, out qTail);
@@ -352,7 +371,9 @@ namespace ProceduralTerrain
                         }
                     }
                     FloodSolid(buf, _cb.visitedBuf, _cb.islandQueue, bw, bh, stride_x, qHead, ref qTail);
+                    _iReground = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
+                else _iResolve = _iReground = _iLabel;
 
                 int removed = 0;
                 for (int i = 0; i < islandBufSize; i++)
@@ -361,6 +382,9 @@ namespace ProceduralTerrain
                 Log.LogDebug($"[ProceduralTerrain] island-fill zone ({ox},{oz}): pre={!needsFullPass} seeds={qTail} removed={removed}");
             }
             _phIsland = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (_iFlood == _iA) _iFlood = _iLabel = _iResolve = _iReground = _phIsland;   // island step skipped
+            double _resNbB = _nbrBuildMs - _nbB0, _resNbW = _nbrWaitMs - _nbW0;
+            _islandSplit = $"island=[pre={TsMs(_phBlur, _iA):F1} flood={TsMs(_iA, _iFlood):F1} label={TsMs(_iFlood, _iLabel):F1} resolve={TsMs(_iLabel, _iResolve):F1}(nbrBuild={_resNbB:F1} x{_nbrBuilds} nbrWait={_resNbW:F1} other={TsMs(_iLabel, _iResolve) - _resNbB - _resNbW:F1}) reground={TsMs(_iResolve, _iReground):F1} remove={TsMs(_iReground, _phIsland):F1}]";
 
             // Pocket removal only where a real 3D SDF mode carved volume. A HEIGHTMAP-only zone (caldera/dune/ocean
             // island) is a single surface — topologically it CANNOT have a sealed air pocket (no overhangs), same as
@@ -556,8 +580,9 @@ namespace ProceduralTerrain
             _phSparse = System.Diagnostics.Stopwatch.GetTimestamp();
             double _pms(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             double _ptot = _pms(_ph0, _phSparse);
+            _lastCarveSrc = $"live[total={_ptot:F1} see PT-phases]";
             if (_ptot > 5.0)
-                (_ptot > 2000.0 ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
+                (_ptot > 2000.0 || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] setupMarks={_setupMarkSum:F1} setupUnmarked={_pms(_ph0,_phSetup) - _setupMarkSum:F1} corridorNetInSetup={_setupNetMs:F1} corridorNetTotal={_netMs:F1} {_islandSplit} fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
 
             if (_dumpZonesRemaining > 0)
             {
@@ -643,6 +668,21 @@ namespace ProceduralTerrain
 
         // ── Cross-zone face cache helpers ─────────────────────────────────────────
 
+        // True when Carve's bake fast path will serve this zone (same conditions). That path uses the baked extent and
+        // ignores the caller's range, so the bridge can skip ComputeYBounds (cold VanillaHeight builds, 48–357 ms).
+        internal static bool WillServeFromBake(int ox, int oz, int width, out int yLo, out int yHi)
+        {
+            yLo = yHi = 0;
+            if (!_bakeLoadAttempted) { _bakeLoadAttempted = true; LoadBakeFile(); }
+            if (Plugin._composeDumpSb != null || _forceFreshCarve) return false;
+            if (_parallelBakeActive && System.Threading.Thread.CurrentThread.ManagedThreadId != Plugin._mainThreadId) return false;
+            if (!TryGetBakeZone(ox, oz, out var e) || e == null || e.bw != width + 2 * _overlap) return false;
+            yLo = e.extLo; yHi = e.extLo + e.bh;
+            return true;
+        }
+        static bool TryGetBakeZoneT(int ox, int oz, out BakeZone z, ref long tEnd)
+        { bool ok = TryGetBakeZone(ox, oz, out z); tEnd = System.Diagnostics.Stopwatch.GetTimestamp(); return ok; }
+
         internal static (int yLo, int yHi) ComputeYBoundsPublic(int ox, int oz, int w, float s, WorldGenerator wg)
             => ComputeYBounds(ox, oz, w, s, wg);
 
@@ -654,12 +694,18 @@ namespace ProceduralTerrain
             // COARSE sample: bounds only need the surface min/max, not every column. Step 4 cuts the per-column ApplyAll
             // (the invade hot-path) ~16× here; the caller's hi/lo margins (24+ vox) absorb any peak missed between samples.
             const int yStep = 4;
+            long ybGround = 0, ybApply = 0; int ybN = 0;
             for (int gx = -overlap; gx <= w + overlap; gx += yStep)
             for (int gz = -overlap; gz <= w + overlap; gz += yStep)
             {
                 float wx = (ox + gx) * s, wz = (oz + gz) * s;
                 // Bound by the COMPOSED surface (vanilla + heightmap modes) so the extent covers caldera massif/rim/bowl.
-                float h = HeightmapMode.ApplyAll(GroundHeight(wx, wz, wg), wx, wz, wg) / s;
+                long _yt0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                float g0 = GroundHeight(wx, wz, wg);
+                long _yt1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                float h = HeightmapMode.ApplyAll(g0, wx, wz, wg) / s;
+                long _yt2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                ybGround += _yt1 - _yt0; ybApply += _yt2 - _yt1; ybN++;
                 if (h < minH) { minH = h; minWX = wx; minWZ = wz; }
                 if (h > maxH) { maxH = h; maxWX = wx; maxWZ = wz; }
             }
@@ -670,8 +716,13 @@ namespace ProceduralTerrain
                 HeightmapMode._anomalyN++;
                 Log.LogWarning($"[PT-ybounds-anom] zone({ox},{oz}) span={(maxH - minH):F0}vox  minH={minH * s:F0}m @({minWX:F0},{minWZ:F0})  maxH={maxH * s:F0}m @({maxWX:F0},{maxWZ:F0})");
             }
+            _ybSplit = $"n={ybN} ground={TsMs(0, ybGround):F1} modes={TsMs(0, ybApply):F1}";
             return ((int)Math.Floor(minH) - 2, (int)Math.Ceiling(maxH) + 2);
         }
+        // Last ComputeYBounds split on this thread (sample count, GroundHeight ms, HeightmapMode.ApplyAll ms) — read by [PT-serve].
+        [ThreadStatic] internal static string? _ybSplit;
+        // Carve's own pre-source split on this thread (LoadBakeFile / BuildLocationCache / TryGetBakeZone / PopulateSparseFromBake).
+        [ThreadStatic] internal static string? _carvePreSplit;
 
         // The coarse-Y running field samples levels at cy = 0, cvY, 2cvY… measured from the buffer bottom (extLo).
         // Unaligned, two buffers with different extLo (live vs bake, or two neighbouring zones) sample DIFFERENT
@@ -697,8 +748,10 @@ namespace ProceduralTerrain
             if (biomeMajority > 0f)
                 foreach (var kv in _biomeParams) { var bp = kv.Value; if (bp != null && mi < bp.Length && bp[mi] != null && bp[mi].Length > 0 && bp[mi][0] > 0f) mask |= (int)kv.Key; }
             biomeMask = mask;
-            return LocationVoronoi.GetNetwork(Plugin._corridorSteiner, Plugin._corridorClearance,
-                                              covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, mask);
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { return LocationVoronoi.GetNetwork(Plugin._corridorSteiner, Plugin._corridorClearance,
+                                              covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, mask); }
+            finally { _netMs += TsMs(t0, System.Diagnostics.Stopwatch.GetTimestamp()); }
         }
 
         // Build the global corridor graph + every chain-routed mode's network in the BACKGROUND as soon as the location
@@ -712,33 +765,54 @@ namespace ProceduralTerrain
             if (!_corridorGraph) return;
             int gen = System.Threading.Interlocked.Increment(ref _warmGen);
             _corridorWarmBusy = true;
+            WarmStage("queued");
+            long tq = System.Diagnostics.Stopwatch.GetTimestamp();
             System.Threading.Tasks.Task.Run(() =>
             {
-                try
-                {
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    LocationVoronoi.Get(_corridorSteiner, _corridorClearance);
-                    double gMs = sw.Elapsed.TotalMilliseconds;
-                    var pipeline = _pipeline; int nets = 0;
-                    for (int mi = 0; mi < pipeline.Length; mi++)
-                    {
-                        if (gen != _warmGen) return;   // superseded (new location set / reload)
-                        float route = 0f, maj = 0f;
-                        foreach (var kv in _biomeParams)
-                        {
-                            var bp = kv.Value; if (bp == null || mi >= bp.Length || bp[mi] == null) continue;
-                            if (bp[mi].Length > 55 && bp[mi][55] > route) route = bp[mi][55];
-                            if (bp[mi].Length > 42 && bp[mi][42] > maj) maj = bp[mi][42];
-                        }
-                        if (route <= 0.5f) continue;
-                        GetModeNetwork(mi, 0f, 0f, 0f, 0f, 0f, 0f, maj, out _);
-                        nets++;
-                    }
-                    Log.LogInfo($"[PT-corridorwarm] graph {gMs:F0}ms + {nets} mode network(s), total {sw.Elapsed.TotalMilliseconds:F0}ms (background, at location load)");
-                }
+                WarmStage($"task started {TsMs(tq, System.Diagnostics.Stopwatch.GetTimestamp()):F0}ms after queueing (thread {System.Threading.Thread.CurrentThread.ManagedThreadId})");
+                Log.LogInfo($"[PT-corridorwarm] {_warmStage}");
+                try { PtAlloc.Mark(); WarmCorridorCore(gen, noBuild: false, out _); WarmStage("done"); }
                 catch (Exception e) { Log.LogWarning($"[PT-corridorwarm] failed: {e}"); }
-                finally { if (gen == _warmGen) _corridorWarmBusy = false; }
+                finally { PtAlloc.Book(ref PtAlloc.Corridor, ref PtAlloc.CorridorCpu); if (gen == _warmGen) _corridorWarmBusy = false; }
             });
+        }
+
+        // Graph + every chain-routed mode's network. noBuild: only LOAD stored copies (bake / sidecar, hash-validated);
+        // returns false if any is missing or stale, without building (the client then asks the server instead).
+        // Last step the warm-up reached + when (main-thread watchdog in CorridorSyncTick reports it if it stops moving).
+        internal static volatile string _warmStage = "idle";
+        internal static long _warmStageAt;
+        internal static void WarmStage(string s) { _warmStage = s; System.Threading.Interlocked.Exchange(ref _warmStageAt, System.Diagnostics.Stopwatch.GetTimestamp()); }
+        internal static bool WarmCorridorCore(int gen, bool noBuild, out int nets)
+        {
+            nets = 0;
+            LocationVoronoi.NoBuild = noBuild;
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                WarmStage("graph: Get");
+                if (LocationVoronoi.Get(_corridorSteiner, _corridorClearance) == null) { WarmStage("graph: null"); return false; }
+                double gMs = sw.Elapsed.TotalMilliseconds;
+                var pipeline = _pipeline;
+                for (int mi = 0; mi < pipeline.Length; mi++)
+                {
+                    if (gen != _warmGen) return false;   // superseded (new location set / reload)
+                    float route = 0f, maj = 0f;
+                    foreach (var kv in _biomeParams)
+                    {
+                        var bp = kv.Value; if (bp == null || mi >= bp.Length || bp[mi] == null) continue;
+                        if (bp[mi].Length > 55 && bp[mi][55] > route) route = bp[mi][55];
+                        if (bp[mi].Length > 42 && bp[mi][42] > maj) maj = bp[mi][42];
+                    }
+                    if (route <= 0.5f) continue;
+                    WarmStage($"network mode {mi}");
+                    if (GetModeNetwork(mi, 0f, 0f, 0f, 0f, 0f, 0f, maj, out _) == null) { WarmStage($"network mode {mi}: null"); return false; }
+                    nets++;
+                }
+                Log.LogInfo($"[PT-corridorwarm] graph {gMs:F0}ms + {nets} mode network(s), total {sw.Elapsed.TotalMilliseconds:F0}ms (background{(noBuild ? ", load-only check" : "")})");
+                return true;
+            }
+            finally { LocationVoronoi.NoBuild = false; }
         }
 
         static int AlignDownY(int y) { int c = CellVoxY; int r = ((y % c) + c) % c; return y - r; }
@@ -747,6 +821,8 @@ namespace ProceduralTerrain
         [ThreadStatic] static List<(string label, double ms)>? _setupMarks;
         [ThreadStatic] static long _setupMarkT;
         [ThreadStatic] static string? _setupTopStr;
+        [ThreadStatic] static double _setupMarkSum, _setupNetMs;
+        [ThreadStatic] static string? _islandSplit;
         // pt_nbrcheck: hash of the running coarse field after every setup step (only while _captureField), so two carves
         // can be compared step by step and the first divergent step named.
         [ThreadStatic] internal static List<(string label, ulong hash)>? _capStepHashes;
@@ -768,7 +844,7 @@ namespace ProceduralTerrain
                 for (int i = 0; i < n && i < p.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(p[i]); h *= 1099511628211UL; }
             return h;
         }
-        static void SetupMarkReset() { (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
+        static void SetupMarkReset() { _nbrBuildMs = 0; _nbrWaitMs = 0; _netMs = 0; _nbrBuilds = 0; (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
         static void SetupMark(string label)
         {
             if (_captureField)
@@ -793,6 +869,11 @@ namespace ProceduralTerrain
             return string.Join(" ", agg.OrderByDescending(kv => kv.Value).Take(n).Select(kv => $"{kv.Key}={kv.Value:F0}"));
         }
         [ThreadStatic] static int _lastFixpointHops;
+        // Split timers for [PT-phases] (per carve, this thread). Island span sub-steps, plus what ResolveGrounding and
+        // the corridor-network lookup spend INSIDE the spans that contain them.
+        [ThreadStatic] static double _nbrBuildMs, _nbrWaitMs, _netMs;
+        [ThreadStatic] static int _nbrBuilds;
+        static double TsMs(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         [ThreadStatic] internal static bool _forceFreshCarve;      // pt_rangediff: skip the bake serve
         [ThreadStatic] internal static bool _forceRangeOverride;   // pt_rangediff: carve on the caller's range (old live behaviour)
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), (int lo, int hi)> _voxScan = new();   // last Voxheim InitialScan per zone (pt_rangediff)
@@ -813,15 +894,19 @@ namespace ProceduralTerrain
             int res = ResTag;
             if (_zoneFaceCache.TryGetValue((zox, zoz), out var nc) && nc.percolValid && nc.res == res) return nc;
             bool claimedN = false;
-            if (_rollCapturing && WaitForZoneFace((zox, zoz), out claimedN) &&
-                _zoneFaceCache.TryGetValue((zox, zoz), out nc) && nc.percolValid && nc.res == res) return nc;
+            long tw = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool waited = _rollCapturing && WaitForZoneFace((zox, zoz), out claimedN);
+            _nbrWaitMs += TsMs(tw, System.Diagnostics.Stopwatch.GetTimestamp());
+            if (waited && _zoneFaceCache.TryGetValue((zox, zoz), out nc) && nc.percolValid && nc.res == res) return nc;
             bool capWas = _captureField; _captureField = false;   // pt_nbrcheck: neighbour setups aren't this carve's steps
             string why = _zoneFaceEverValid.ContainsKey((zox, zoz)) ? "evicted" : HasBakedZone(zox, zoz) ? "baked" : "new";
             System.Threading.Interlocked.Increment(ref why == "evicted" ? ref _nbrWhyEvicted : ref why == "baked" ? ref _nbrWhyBaked : ref _nbrWhyNew);
             try
             {
+                long tb = System.Diagnostics.Stopwatch.GetTimestamp();
                 var (zyLo, zyHi) = ComputeYBounds(zox, zoz, w, s, wg);
                 var r = ComputeZoneFaceCache(zox, zoz, w, zyLo, zyHi);
+                _nbrBuildMs += TsMs(tb, System.Diagnostics.Stopwatch.GetTimestamp()); _nbrBuilds++;
                 computed++;
                 Log.LogInfo($"[PT-nbr] ({ox},{oz}) rebuilt neighbour ({zox},{zoz}): {why}  (totals evicted={_nbrWhyEvicted} baked={_nbrWhyBaked} new={_nbrWhyNew}; nbrfield {NeighborFieldCache.Count} fields {NeighborFieldCache.Bytes >> 20}MB)");
                 return r;
@@ -1753,6 +1838,7 @@ namespace ProceduralTerrain
                         // PATH-SOURCE modes (pathsource≥0.5, e.g. caldera_rim) stamp ONLY along their path — skip the
                         // default lattice SCATTER entirely, else coverage=1 carves blobs across the whole biome (the
                         // "purple ticks everywhere, no ring" bug). The guard on the outer loop makes it run zero iterations.
+                        SetupMark(mode.Name + ":params");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
                         for (int li = li0; li <= li1 && pathSource < 0.5f; li++)
                         for (int lj = lj0; lj <= lj1; lj++)
                         for (int lk = lk0; lk <= lk1; lk++)
@@ -2193,6 +2279,7 @@ namespace ProceduralTerrain
                                 }
                             }
                         }
+                        SetupMark(mode.Name + ":lattice");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // CALDERA (graph-free macro path): consume the caldera IPathSource and stamp along its loops —
                         // the same follower as the canal block below, but with no corridor-graph precondition. Gated
@@ -2236,6 +2323,7 @@ namespace ProceduralTerrain
                                 }
                             }
                         }
+                        SetupMark(mode.Name + ":pathsource");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // NETWORK-DRIVEN CANALS + ATRIUMS: the shared CorridorNetwork (coast mouths routed inland and
                         // unioned) is the single source. We stamp its canal polylines near this zone, and atriums are
@@ -2253,6 +2341,7 @@ namespace ProceduralTerrain
                             // whole global network rebuilt every carve → stall. Use the peak (unblended, max over
                             // biomes using the mode), identical everywhere → one build, cached.
                             var net = GetModeNetwork(mi, coverage, atriumMrg, atriumRad, atriumMinD, chainN, chainStep, biomeMajority, out int biomeMask);
+                            SetupMark(mode.Name + ":netget");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
                             if (net != null)
                             {
                                 float cStep = Mathf.Max(1f, Mathf.Abs(chainStep));
@@ -2308,6 +2397,7 @@ namespace ProceduralTerrain
                                 if (_stMs > 200 && System.Threading.Interlocked.Increment(ref _slowStampLogs) <= 30)
                                     Log.LogInfo($"[PT-canalstamp] ({ox},{oz}) {mode.Name}: {canalScratch.Count} canals, {_stAll} stamp points, {_stKept} kept, {_stMs:F0}ms");
 
+                                SetupMark(mode.Name + ":tubes");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
                                 // ATRIUM DOMES at network junctions — depth-scaled, noisy (central + satellites), with a
                                 // breach shaft. On the network by construction, so always reachable via the canals.
                                 if (atriumRad > 0f)
@@ -2428,6 +2518,7 @@ namespace ProceduralTerrain
                                         }
                                     }
                                 }
+                                SetupMark(mode.Name + ":atriums");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
                             }
                         }
 
@@ -2465,6 +2556,7 @@ namespace ProceduralTerrain
                             if (!buckets.TryGetValue(key, out var lst)) { lst = new List<int>(); buckets[key] = lst; }
                             lst.Add(ci);
                         }
+                        SetupMark(mode.Name + ":diag+buckets");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // union spheres into the running field
                         int dbgHit = 0;
@@ -2547,6 +2639,7 @@ namespace ProceduralTerrain
                                 if (nr != r) { r = nr; dbgHit++; }
                             }
                         }
+                        SetupMark(mode.Name + ":voxels");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // ATRIUM DOMES — carved in their OWN pass with their OWN ellipsoid shape (per-stamp stretch
                         // sN/sG/sT on a hashed horizontal axis), DECOUPLED from the canal tube shape. Smooth-subtract
@@ -2584,6 +2677,7 @@ namespace ProceduralTerrain
                                 }
                             }
                         }
+                        SetupMark(mode.Name + ":domes");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // BREACH SHAFTS — carved HARD (fuse=0) as round spheres, AFTER the fused union. The mode's
                         // smooth-fuse shrinks thin carves by ~fuse at their boundary, which seals this narrow column
@@ -2610,6 +2704,7 @@ namespace ProceduralTerrain
                                 }
                             }
                         }
+                        SetupMark(mode.Name + ":shafts");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
 
                         // CONNECTOR TUBES — same hard sphere subtract as shafts; guarantees each dome has carved exits
                         // in its own buffer so pocket-removal never seals it (the seam-cork fix).
@@ -2634,6 +2729,7 @@ namespace ProceduralTerrain
                                 }
                             }
                         }
+                        SetupMark(mode.Name + ":connectors");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
                         Log.LogDebug($"[PT-blobs] centers={centers.Count} L={L:F0} rad=[{minR:F1},{maxR:F1}] stretchN={stretchN:F1} carve={carve} branches={branchEvents} branchprob={branchProb:F2} flow={flowSteer:F2} hub={hubSeek:F2} maxreach={maxChainReach:F0}m ridgeratio={ridgeRatio:F1} solidVoxels={dbgHit} curv=[{curvMin:F3},{curvMax:F3}] shafts={shaftStamps.Count}");
                         if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
                         else eikDirty = true;
@@ -3603,6 +3699,14 @@ namespace ProceduralTerrain
                            out GameObject root, ref bool __result)
         {
             root = null;
+            // Corridor data being built/loaded/awaited: hold EVERY zone spawn (any mode, generated or not — its heightmap
+            // would be skinned by Voxheim and carved synchronously on this thread, waiting on the network). Valheim
+            // retries next tick, so the main thread never waits. Applies on dedicated servers too (the prefetch gate below
+            // doesn't run there). Ends when the build/load/transfer finishes.
+            // Server: only zones it hasn't generated yet (those run its vegetation carve). Client: every zone (Voxheim
+            // carves any zone it skins on the main thread).
+            bool srvGenerated = ZNet.instance != null && ZNet.instance.IsDedicated() && _isGen != null && (bool)_isGen.Invoke(__instance, new object[] { zoneID })!;
+            if (Plugin.CorridorHold && !srvGenerated) { Plugin.NoteHold($"zone {zoneID.x},{zoneID.y}"); __result = false; return false; }
             if (!ZonePrefetcher.Active) return true;                        // feature off (or dedicated server) → vanilla, no gating
             if (mode != ZoneSystem.SpawnMode.Full && mode != ZoneSystem.SpawnMode.Ghost) return true;
             if (_isGen != null && (bool)_isGen.Invoke(__instance, new object[] { zoneID })!) return true;  // already generated → don't block revisits
