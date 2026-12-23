@@ -86,7 +86,32 @@ namespace ProceduralTerrain
                 }
                 Plugin.Log.LogInfo($"[PT-surfcmp]   ring {name} (E,NE,N,NW,W,SW,S,SE; m vs y){sb}");
             }
-            args.Context?.AddString($"[PT] pt_surfcmp: {worst.Count} grid points in {byBiome.Count} biomes, {nl} locations — see log [PT-surfcmp]");
+            // PLACED locations with NO Location object in the scene (their non-networked root — which carries the
+            // terrain modifiers — isn't loaded): placed y vs bake/ground at the centre and a 4m/8m ring.
+            var locObjs = UnityEngine.Object.FindObjectsOfType<Location>().Select(o => o.transform.position).ToList();
+            int nu = 0;
+            if (ZoneSystem.instance != null)
+                foreach (var li in ZoneSystem.instance.m_locationInstances.Values)
+                {
+                    Vector3 lp = li.m_position;
+                    if (Utils.DistanceXZ(lp, c) > radius || locObjs.Any(o => Utils.DistanceXZ(o, lp) < 2f)) continue;
+                    float recY = lp.y;                                   // vanilla's instance y (never rewritten by our spawn patch)
+                    if (WorldGenerator.instance != null && Plugin._conformLocations)
+                        lp.y = SpawnLocationPatch.PlacementY(li.m_location?.m_prefabName, lp, WorldGenerator.instance, out _);
+                    nu++;
+                    int mask = LayerMask.GetMask("terrain");
+                    string Gnd(float x, float z) => Physics.Raycast(new Vector3(x, lp.y + 100f, z), Vector3.down, out var hit, 300f, mask) ? $"{hit.point.y - lp.y:+0.0;-0.0}" : "?";
+                    string Bk(float x, float z) => Plugin.TryGetBakeSurfaceY(x, z, out float bz) ? $"{bz - lp.y:+0.0;-0.0}" : "?";
+                    var sb = new System.Text.StringBuilder();
+                    foreach (float r in new[] { 4f, 8f })
+                    {
+                        var g = new List<string>(); var b2 = new List<string>();
+                        for (int k = 0; k < 8; k++) { float a = k * Mathf.PI / 4f, x = lp.x + Mathf.Cos(a) * r, z = lp.z + Mathf.Sin(a) * r; g.Add(Gnd(x, z)); b2.Add(Bk(x, z)); }
+                        sb.Append($" | r={r:F0} ground[{string.Join(" ", g)}] bake[{string.Join(" ", b2)}]");
+                    }
+                    Plugin.Log.LogInfo($"[PT-surfcmp] unloaded-loc {li.m_location?.m_prefabName,-24} ({lp.x:F0},{lp.z:F0}) spawn y={lp.y:F1} (record y={recY:F1}) placed={li.m_placed} centre ground={Gnd(lp.x, lp.z)} bake={Bk(lp.x, lp.z)} (m vs y){sb}");
+                }
+            args.Context?.AddString($"[PT] pt_surfcmp: {worst.Count} grid points in {byBiome.Count} biomes, {nl} locations ({nu} placed without a Location object) — see log [PT-surfcmp]");
         }
     }
 }

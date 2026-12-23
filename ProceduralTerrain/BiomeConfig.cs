@@ -832,47 +832,6 @@ namespace ProceduralTerrain
             p.composeSmoothY *= rcp;
         }
 
-        // ── voxcaves_probe: biome blend breakdown logged to console ──────────────────
-        static Dictionary<int, int> SetupPointBlend(float worldX, float worldZ, WorldGenerator wg, float s,
-            out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center)
-        {
-            coarseStep = CellVox * s;
-            int pad  = (int)(_biomeBlendRadius / coarseStep) + 2;
-            pcw      = 1 + 2 * pad;
-            pgSize   = pcw * pcw;
-            maxHops  = (int)(_biomeBlendRadius / coarseStep) + 1;
-            center   = pad * pcw + pad;
-
-            int fracStride = pgSize * MaxBiomeSlots;
-            if (_biomeFrac == null || _biomeFrac.Length < fracStride) _biomeFrac = new float[fracStride];
-            Array.Clear(_biomeFrac, 0, fracStride);
-            if (_biomeDist == null || _biomeDist.Length < pgSize) _biomeDist = new int[pgSize];
-            if (_biomeBfsQ == null || _biomeBfsQ.Length < pgSize) _biomeBfsQ = new int[pgSize];
-
-            var biomeSlot = new Dictionary<int, int>(MaxBiomeSlots);
-            float subWeight = 1f / (SuperN * SuperN);
-            for (int px = 0; px < pcw; px++)
-            for (int pz = 0; pz < pcw; pz++)
-            {
-                float cx = worldX + (px - pad) * coarseStep;
-                float cz = worldZ + (pz - pad) * coarseStep;
-                int cellBase = (px * pcw + pz) * MaxBiomeSlots;
-                for (int si = 0; si < SuperN; si++)
-                for (int sk = 0; sk < SuperN; sk++)
-                {
-                    int b = (int)wg.GetBiome(cx + (si + 0.5f) * coarseStep / SuperN,
-                                             cz + (sk + 0.5f) * coarseStep / SuperN);
-                    if (!biomeSlot.TryGetValue(b, out int slot))
-                    {
-                        if (biomeSlot.Count >= MaxBiomeSlots) continue;
-                        slot = biomeSlot.Count;
-                        biomeSlot[b] = slot;
-                    }
-                    _biomeFrac[cellBase + slot] += subWeight;
-                }
-            }
-            return biomeSlot;
-        }
 
         static readonly System.Text.StringBuilder _probeBuf = new();
         static void ProbeLog(string msg)
@@ -883,77 +842,15 @@ namespace ProceduralTerrain
             try { System.IO.File.WriteAllText(System.IO.Path.Combine(Plugin.PTConfigDir, "pt_probe.txt"), _probeBuf.ToString()); } catch { }
         }
 
-        // Build the point's biome-blend contribution list (mirrors the contributions ProbeBlend/BakeBlendedProfiles
-        // build). Shared by the blended-param lookup below so diagnostics see exactly what the carve blends.
-        static List<(string name, int distCells, float frac, float w, CaveProfile prof)> BuildContributions(
-            float worldX, float worldZ, WorldGenerator wg, float s, out float totW)
-        {
-            var profs = _biomeProfiles;
-            var biomeSlot = SetupPointBlend(worldX, worldZ, wg, s,
-                out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center);
-            totW = 0f;
-            var contributions = new List<(string, int, float, float, CaveProfile)>();
-            foreach (var (biomeInt, slot) in biomeSlot)
-            {
-                RunBiomeBFS(slot, pcw, pgSize, maxHops);
-                int distC = _biomeDist![center];
-                if (distC > maxHops) continue;
-                float t = distC * coarseStep / _biomeBlendRadius;
-                float w = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
-                if (w <= 0f) continue;
-                float frac = distC == 0 ? _biomeFrac![center * MaxBiomeSlots + slot] : 1f;
-                w *= frac;
-                if (w <= 0f) continue;
-                totW += w;
-                var prof = profs.TryGetValue((Heightmap.Biome)biomeInt, out var p) ? p : CaveProfile.Default;
-                contributions.Add(($"{(Heightmap.Biome)biomeInt}", distC, frac, w, prof));
-            }
-            if (_coastFade > 0f)
-            {
-                const float SeaLevel = 30f;
-                float h = GroundHeight(worldX, worldZ, wg);
-                float coastW = 1f - Mathf.Clamp01((h - SeaLevel) / _coastFade);
-                if (coastW > 0f)
-                {
-                    var oceanProf = profs.TryGetValue(Heightmap.Biome.Ocean, out var op) ? op : CaveProfile.Default;
-                    totW += coastW;
-                    contributions.Add(($"Ocean(coast)", 0, coastW, coastW, oceanProf));
-                }
-            }
-            return contributions;
-        }
 
         // Blended per-mode param array at a world XZ (same blend the carve uses), for diagnostics. Null if inactive.
         public static float[]? BlendedModeParams(string modeName, float worldX, float worldZ, WorldGenerator wg, float s)
         {
-            var contributions = BuildContributions(worldX, worldZ, wg, s, out float totW);
-            if (totW <= 0f) return null;
-            var pipeline = _pipeline; var bpMap = _biomeParams;
-            for (int mi = 0; mi < pipeline.Length; mi++)
-            {
-                var mode = pipeline[mi];
-                if (!string.Equals(mode.Name, modeName, StringComparison.OrdinalIgnoreCase)) continue;
-                int pc = mode.ParamCount;
-                if (pc == 0) return null;
-                float[] acc = new float[pc];
-                float presentW = 0f;
-                foreach (var (name, _, _, w, _) in contributions)
-                {
-                    if (!System.Enum.TryParse<Heightmap.Biome>(name, out var biome)) biome = Heightmap.Biome.Ocean;
-                    float[][] bmp = bpMap.TryGetValue(biome, out var a) ? a : System.Array.Empty<float[]>();
-                    float[]? mArr = (mi < bmp.Length) ? bmp[mi] : null;
-                    bool present = mArr != null;
-                    if (present) presentW += w;
-                    for (int pii = 0; pii < pc; pii++)
-                    {
-                        if (pii > 0 && !present) continue;
-                        acc[pii] += w * (mArr != null && pii < mArr.Length ? mArr[pii] : 0f);
-                    }
-                }
-                float[] blendedP = new float[pc];
-                ModeDefinition.BlendParams(blendedP, acc, totW, presentW, pc);
-                return blendedP;
-            }
+            var pb = BlendAt(worldX, worldZ, wg);
+            if (pb.totW <= 0f) return null;
+            for (int mi = 0; mi < _pipeline.Length; mi++)
+                if (string.Equals(_pipeline[mi].Name, modeName, StringComparison.OrdinalIgnoreCase))
+                    return _pipeline[mi].ParamCount == 0 ? null : pb.modeParams[mi];
             return null;
         }
 
@@ -962,107 +859,22 @@ namespace ProceduralTerrain
             _probeBuf.Clear();
             ProbeLog($"=== pt_probe @ ({worldX:F1}, {worldZ:F1}) ===");
             var profs     = _biomeProfiles;
-            var biomeSlot = SetupPointBlend(worldX, worldZ, wg, s,
-                out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center);
-
-            // ── Biome blend ──────────────────────────────────────────────────────────
-            var sb = new System.Text.StringBuilder();
-            sb.Append($"  center cell fractions: ");
-            foreach (var (biomeInt, slot) in biomeSlot)
-            {
-                float f = _biomeFrac[center * MaxBiomeSlots + slot];
-                if (f > 0f) sb.Append($"{(Heightmap.Biome)biomeInt}={f:F2} ");
-            }
-            ProbeLog(sb.ToString());
-
-            float totW = 0f;
-            var contributions = new List<(string name, int distCells, float frac, float w, CaveProfile prof)>();
-
-            foreach (var (biomeInt, slot) in biomeSlot)
-            {
-                RunBiomeBFS(slot, pcw, pgSize, maxHops);
-                int distC = _biomeDist![center];
-                if (distC > maxHops) continue;
-                float t = distC * coarseStep / _biomeBlendRadius;
-                float w = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
-                if (w <= 0f) continue;
-                float frac = distC == 0 ? _biomeFrac![center * MaxBiomeSlots + slot] : 1f;
-                w *= frac;
-                if (w <= 0f) continue;
-                totW += w;
-                var prof = profs.TryGetValue((Heightmap.Biome)biomeInt, out var p) ? p : CaveProfile.Default;
-                contributions.Add(($"{(Heightmap.Biome)biomeInt}", distC, frac, w, prof));
-            }
-
-            // ── CoastFade injection (mirrors BakeBlendedProfiles step 2b) ────────────
-            float coastWProbe = 0f;
-            if (_coastFade > 0f)
-            {
-                const float SeaLevel = 30f;
-                float h = GroundHeight(worldX, worldZ, wg);
-                coastWProbe = 1f - Mathf.Clamp01((h - SeaLevel) / _coastFade);
-                if (coastWProbe > 0f)
-                {
-                    var oceanProf = profs.TryGetValue(Heightmap.Biome.Ocean, out var op) ? op : CaveProfile.Default;
-                    totW += coastWProbe;
-                    contributions.Add(($"Ocean(coast)", 0, coastWProbe, coastWProbe, oceanProf));
-                }
-            }
-
-            if (totW <= 0f) { ProbeLog("  no biome contribution (totW=0)"); return; }
-
-            ProbeLog($"  blendRadius={_biomeBlendRadius} coastFade={_coastFade:F0} coarseStep={coarseStep:F1} maxHops={maxHops}  totW={totW:F3}");
-            foreach (var (name, distCells, frac, w, prof) in contributions)
-            {
-                float normW = w / totW;
-                float worldDist = distCells * coarseStep;
-                ProbeLog($"  [{name}]  dist={worldDist:F0}wu ({distCells} hops)  seedFrac={frac:F2}  weight={w:F3}  normW={normW:P0}  blur={prof.blur_passes:F0}  floorDepth={prof.floorDepth:F1}");
-            }
-
-            // ── Blended profile + full per-mode params ───────────────────────────────
-            float rcp = 1f / totW;
-            float blendBlur  = contributions.Sum(c => c.w * c.prof.blur_passes) * rcp;
-            float blendFloor = contributions.Sum(c => c.w * c.prof.floorDepth)  * rcp;
-            ProbeLog($"  → blended: blur={blendBlur:F1}  floorDepth={blendFloor:F1}  pipeline={_pipeline.Length} modes");
-
-            var bpMap    = _biomeParams;
+            // The carve's own blend at this point's carve cell (stored zone weights → BlendCell).
+            var pb = BlendAt(worldX, worldZ, wg);
+            if (pb.totW <= 0f) { ProbeLog("  no biome contribution (totW=0)"); return; }
+            ProbeLog($"  blendRadius={_biomeBlendRadius} coastFade={_coastFade:F0} totW={pb.totW:F3}");
+            foreach (var (biome, w) in pb.biomes) ProbeLog($"  [{biome}]  weight={w:F3}  normW={w / pb.totW:P0}");
+            if (pb.coastW > 1e-6f) ProbeLog($"  [Ocean(coast)]  weight={pb.coastW:F3}  normW={pb.coastW / pb.totW:P0}");
+            ProbeLog($"  → blended: blur={pb.prof.blur_passes:F1}  floorDepth={pb.prof.floorDepth:F1}  pipeline={_pipeline.Length} modes");
             var pipeline = _pipeline;
             for (int mi = 0; mi < pipeline.Length; mi++)
             {
-                var mode = pipeline[mi];
-                float[][] bmpActive = Array.Empty<float[]>();
-                foreach (var (name, _, _, w, _) in contributions)
-                {
-                    if (!System.Enum.TryParse<Heightmap.Biome>(name, out var biome)) continue;
-                    if (bpMap.TryGetValue(biome, out var a) && mi < a.Length && a[mi] != null)
-                        bmpActive = a; // use first contributing biome that has params (blend below)
-                }
-                // build blended param array for this mode
-                int pc = mode.ParamCount;
-                if (pc == 0) continue;
-                float[] acc = new float[pc];
-                float presentW = 0f;
-                foreach (var (name, _, _, w, _) in contributions)
-                {
-                    if (!System.Enum.TryParse<Heightmap.Biome>(name, out var biome)) biome = Heightmap.Biome.Ocean;
-                    float[][] bmp = bpMap.TryGetValue(biome, out var a) ? a : Array.Empty<float[]>();
-                    float[]? mArr = (mi < bmp.Length) ? bmp[mi] : null;
-                    bool present = mArr != null;
-                    if (present) presentW += w;
-                    for (int pi = 0; pi < pc; pi++)
-                    {
-                        if (pi > 0 && !present) continue;
-                        acc[pi] += w * (mArr != null && pi < mArr.Length ? mArr[pi] : 0f);
-                    }
-                }
-                float[] blendedP = new float[pc];
-                ModeDefinition.BlendParams(blendedP, acc, totW, presentW, pc);
-                if (blendedP[0] <= 0f) continue;
-
+                var mode = pipeline[mi]; var blendedP = pb.modeParams[mi];
+                if (blendedP.Length == 0 || blendedP[0] <= 0f) continue;
                 var psb = new System.Text.StringBuilder();
                 psb.Append($"    [{mi}] {mode.Name}  ");
                 string[] pnames = mode.ParamNames;
-                for (int pi = 0; pi < pc; pi++)
+                for (int pi = 0; pi < blendedP.Length; pi++)
                     psb.Append($"{(pi < pnames.Length ? pnames[pi] : pi.ToString())}={blendedP[pi]:G4}  ");
                 ProbeLog(psb.ToString());
             }
@@ -1109,33 +921,6 @@ namespace ProceduralTerrain
             }
         }
 
-        // ── Point-query biome blend — same supersampled fractional approach as BakeBlendedProfiles ──
-        // Used by callers that need a blend for a single world point (e.g. hot-reload ceiling estimate).
-        static CaveProfile PointBlendProfile(float worldX, float worldZ, WorldGenerator wg, float s)
-        {
-            var profs     = _biomeProfiles;
-            var biomeSlot = SetupPointBlend(worldX, worldZ, wg, s,
-                out float coarseStep, out int pcw, out int pgSize, out int maxHops, out int center);
-
-            var   result = new CaveProfile();
-            float totW   = 0f;
-
-            foreach (var (biomeInt, slot) in biomeSlot)
-            {
-                RunBiomeBFS(slot, pcw, pgSize, maxHops);
-                int distC = _biomeDist![center];
-                if (distC > maxHops) continue;
-                float tC = distC * coarseStep / _biomeBlendRadius;
-                float w  = _biomeBlendSmooth ? 1f - tC * tC * (3f - 2f * tC) : 1f - tC;
-                if (w <= 0f) continue;
-                if (distC == 0) w *= _biomeFrac![center * MaxBiomeSlots + slot];
-                if (w <= 0f) continue;
-                var prof = profs.TryGetValue((Heightmap.Biome)biomeInt, out var p) ? p : CaveProfile.Default;
-                AccumulateProfile(ref result, ref totW, in prof, w);
-            }
-            NormalizeProfile(ref result, totW);
-            return result;
-        }
 
         // ── Distance-based biome weight pipeline ─────────────────────────────────────
         // For each coarse grid cell, computes the world-space distance to each distinct
@@ -1160,12 +945,42 @@ namespace ProceduralTerrain
             return _riverWeightFn;
         }
 
-        static void BakeBlendedProfiles(int cw4, int ox, int oz, int overlap, float s, WorldGenerator wg)
+        // ── Zone blend weights: the ONE biome/coast blend computation ─────────────────────────────────────────
+        // Per carve cell of a zone: the contributing biomes (slot order) with their geometric weight (BFS falloff ×
+        // fractional membership at distance 0), and the coastline Ocean weight. This is the expensive part
+        // (supersampled GetBiome + per-biome BFS); it is computed once per (zone, cell size) and stored, and every
+        // consumer — the carve (BakeBlendedProfiles) and the composed surface — reads the stored weights.
+        internal sealed class ZoneBlendWeights
         {
-            var profs = _biomeProfiles;
-            CaveProfile GetP(Heightmap.Biome b) =>
-                profs.TryGetValue(b, out var p) ? p : CaveProfile.Default;
+            public int cw4;
+            public int[] off = null!;      // [cell] → start in biome/w; off[cellCount] = total
+            public int[] biome = null!;    // biome enum-int, slot order within a cell
+            public float[] w = null!;
+            public float[] coastW = null!; // [cell] coastline Ocean weight (0 = none)
+            public bool extentSet; public int extLo, extHi;   // zone Y extent (ZoneExtent), filled on first composed use
+        }
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int ox, int oz, int cw4, int cellVox, int overlap, float s), ZoneBlendWeights> _zoneBlendStore = new();
+        static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int, int, int, int, float)> _zoneBlendOrder = new();
+        static object? _zoneBlendFor;   // (_biomeParams, WorldGenerator) the store was built under; cfg reload / new world → cleared
+        const int ZoneBlendCap = 256;   // ~110 KB per bake-res zone → ~28 MB worst case
 
+        internal static ZoneBlendWeights GetZoneBlendWeights(int cw4, int ox, int oz, int overlap, float s, WorldGenerator wg)
+        {
+            var owner = (_biomeParams, wg);
+            if (!Equals(_zoneBlendFor, owner)) { _zoneBlendStore.Clear(); while (_zoneBlendOrder.TryDequeue(out _)) { } _zoneBlendFor = owner; }
+            var key = (ox, oz, cw4, CellVox, overlap, s);
+            if (_zoneBlendStore.TryGetValue(key, out var zb)) return zb;
+            zb = ComputeZoneBlendWeights(cw4, ox, oz, overlap, s, wg);
+            if (_zoneBlendStore.TryAdd(key, zb))
+            {
+                _zoneBlendOrder.Enqueue(key);
+                while (_zoneBlendStore.Count > ZoneBlendCap && _zoneBlendOrder.TryDequeue(out var old)) _zoneBlendStore.TryRemove(old, out _);
+            }
+            return zb;
+        }
+
+        static ZoneBlendWeights ComputeZoneBlendWeights(int cw4, int ox, int oz, int overlap, float s, WorldGenerator wg)
+        {
             int   cellVox    = CellVox;
             // B: decouple biome sampling from carve resolution. Biomes vary over 100m+, so supersampling
             // them at a 1m carve cell was pure waste (the ~60ms/zone). Use a biome grid cell >= 4 voxels
@@ -1212,65 +1027,19 @@ namespace ProceduralTerrain
                 }
             }
 
-            // ── Step 2: per-biome BFS distance transform + accumulate ────────────────
+            // ── Step 2: per-biome BFS distance transform → per-cell weights ────────────────
             int cellCount = cw4 * cw4;
-            if (_blendedProfs == null || _blendedProfs.Length < cellCount)
-                _blendedProfs = new CaveProfile[cellCount];
-            if (_biomeTotW == null || _biomeTotW.Length < cellCount)
-                _biomeTotW = new float[cellCount];
-            for (int i = 0; i < cellCount; i++) { _blendedProfs[i] = new CaveProfile(); _biomeTotW[i] = 0f; }
-            if (_oceanDistCells == null || _oceanDistCells.Length < cellCount) _oceanDistCells = new float[cellCount];
-            for (int i = 0; i < cellCount; i++) _oceanDistCells[i] = 1e9f;   // default: no Ocean nearby (coastFade won't fire inland)
-
-            // SDF-blend: retain per-cell biome contributions (biome + weight) so BakeColumnSdfBlend
-            // can bake each present biome's own params and crossfade the output columns (no param chirp).
-            bool sdfBlend = _blendMode == 1;
-            if (sdfBlend)
-            {
-                int slotStride = cellCount * MaxBiomeSlots;
-                if (_sdfBiomeInt == null || _sdfBiomeInt.Length < slotStride) _sdfBiomeInt = new int[slotStride];
-                if (_sdfBiomeW   == null || _sdfBiomeW.Length   < slotStride) _sdfBiomeW   = new float[slotStride];
-                if (_sdfBiomeN   == null || _sdfBiomeN.Length   < cellCount)  _sdfBiomeN   = new int[cellCount];
-                Array.Clear(_sdfBiomeN, 0, cellCount);
-            }
-
+            var oceanDist = new float[cellCount];
+            for (int i = 0; i < cellCount; i++) oceanDist[i] = 1e9f;   // default: no Ocean nearby (coastFade won't fire inland)
             if (_biomeDist == null || _biomeDist.Length < pgSize) _biomeDist = new int[pgSize];
             if (_biomeBfsQ == null || _biomeBfsQ.Length < pgSize) _biomeBfsQ = new int[pgSize];
 
-            var pipeline = _pipeline;
-            int pLen     = pipeline.Length;
-            var biomeParams = _biomeParams;
-
-            // Compute maxParamCount for flat accumulator layout
-            int maxParamCount = 0;
-            for (int mi = 0; mi < pLen; mi++)
-                if (pipeline[mi].ParamCount > maxParamCount) maxParamCount = pipeline[mi].ParamCount;
-
-            // Ensure bkModeParams sized [pipelineIdx][paramIdx][cellIdx]
-            if (_cb.bkModeParams == null || _cb.bkModeParams.Length < pLen)
-                _cb.bkModeParams = new float[pLen][][];
-            for (int mi = 0; mi < pLen; mi++)
-            {
-                int nP = pipeline[mi].ParamCount;
-                if (_cb.bkModeParams[mi] == null || _cb.bkModeParams[mi].Length < nP)
-                    _cb.bkModeParams[mi] = new float[nP][];
-                for (int pi = 0; pi < nP; pi++)
-                    if (_cb.bkModeParams[mi][pi] == null || _cb.bkModeParams[mi][pi].Length < cellCount)
-                        _cb.bkModeParams[mi][pi] = new float[cellCount];
-            }
-
-            // Local flat accumulator: [mi * maxParamCount + pi] * cellCount + idx
-            var modeParamAcc      = new float[pLen * maxParamCount * cellCount];
-            // Per-mode present weight: sum of biome weights where mode is non-null.
-            // Used to normalize non-amplitude params so absent biomes don't pull them toward zero.
-            var modePresentWAcc   = new float[pLen * cellCount];
-            if (sdfBlend && (_sdfPresentW == null || _sdfPresentW.Length < pLen * cellCount))
-                _sdfPresentW = new float[pLen * cellCount];
-
+            int nSlots = biomeSlot.Count;
+            var cellBiome = new int[cellCount * Math.Max(nSlots, 1)];
+            var cellW     = new float[cellCount * Math.Max(nSlots, 1)];
+            var cellN     = new int[cellCount];
             foreach (var (biomeInt, slot) in biomeSlot)
             {
-                var prof = GetP((Heightmap.Biome)biomeInt);
-
                 // Multi-source BFS: seed from every cell that has any fraction of this biome.
                 RunBiomeBFS(slot, pcw, pgSize, maxHops);
 
@@ -1282,12 +1051,9 @@ namespace ProceduralTerrain
                         int obx = (int)((cx4 * cellVox) / (float)bCell + 0.5f) + pad; if (obx >= pcw) obx = pcw - 1;
                         int obz = (int)((cz4 * cellVox) / (float)bCell + 0.5f) + pad; if (obz >= pcw) obz = pcw - 1;
                         int dc = _biomeDist![obx * pcw + obz];
-                        _oceanDistCells![cx4 * cw4 + cz4] = dc >= int.MaxValue ? 1e9f : dc * coarseStep;
+                        oceanDist[cx4 * cw4 + cz4] = dc >= int.MaxValue ? 1e9f : dc * coarseStep;
                     }
 
-                float[][]? bParams = biomeParams.TryGetValue((Heightmap.Biome)biomeInt, out var bp) ? bp : null;
-
-                // Accumulate weighted profile into each inner coarse cell.
                 // At distance 0, scale by fractional membership so a cell that is 50% BF
                 // contributes half as much as a fully-BF cell at the same distance.
                 for (int cx4 = 0; cx4 < cw4; cx4++)
@@ -1305,105 +1071,130 @@ namespace ProceduralTerrain
                     float t = distCells * coarseStep / _biomeBlendRadius;
                     float w = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
                     if (w <= 0f) continue;
-                    // Scale by fractional membership at the seed cell (distance 0 only).
-                    // For propagated cells (dist > 0) the full falloff weight applies as-is.
-                    if (distCells == 0)
-                        w *= _biomeFrac![pIdx * MaxBiomeSlots + slot];
+                    if (distCells == 0) w *= _biomeFrac![pIdx * MaxBiomeSlots + slot];
                     if (w <= 0f) continue;
-                    int idx = cx4 * cw4 + cz4;
-                    ref var acc = ref _blendedProfs![idx];
-                    AccumulateProfile(ref acc, ref _biomeTotW![idx], in prof, w);
-                    if (sdfBlend)
-                    {
-                        int k = _sdfBiomeN![idx];
-                        if (k < MaxBiomeSlots)
-                        {
-                            _sdfBiomeInt![idx * MaxBiomeSlots + k] = biomeInt;
-                            _sdfBiomeW  ![idx * MaxBiomeSlots + k] = w;
-                            _sdfBiomeN[idx] = k + 1;
-                        }
-                    }
-                    // Accumulate mode params
-                    for (int mi = 0; mi < pLen; mi++)
-                    {
-                        float[]? mBiomeP = (bParams != null && mi < bParams.Length) ? bParams[mi] : null;
-                        bool present = mBiomeP != null;
-                        if (present) modePresentWAcc[mi * cellCount + idx] += w;
-                        int nP = pipeline[mi].ParamCount;
-                        int accBase = (mi * maxParamCount) * cellCount + idx;
-                        for (int pi = 0; pi < nP; pi++)
-                        {
-                            if (pi > 0 && !present) continue; // absent biomes only dilute amplitude
-                            float pv = (mBiomeP != null && pi < mBiomeP.Length) ? mBiomeP[pi] : 0f;
-                            modeParamAcc[accBase + pi * cellCount] += w * pv;
-                        }
-                    }
+                    int idx = cx4 * cw4 + cz4, k = cellN[idx]++;
+                    cellBiome[idx * nSlots + k] = biomeInt; cellW[idx * nSlots + k] = w;
                 }
             }
 
-            // ── Step 2b: Coastline Ocean inflation (distance-to-Ocean, NOT height) ─────
-            // Injects extra Ocean-profile weight within coastFade world units of the actual OCEAN BIOME
-            // (from the Step-2 BFS distance). Suppresses carving near the real coastline — altitude-independent,
-            // so a low inland biome (the swamp) is left alone. Replaces the old height-from-sealevel cutoff.
+            // pack
+            var zb = new ZoneBlendWeights { cw4 = cw4, off = new int[cellCount + 1], coastW = new float[cellCount] };
+            int total = 0;
+            for (int i = 0; i < cellCount; i++) { zb.off[i] = total; total += cellN[i]; }
+            zb.off[cellCount] = total;
+            zb.biome = new int[total]; zb.w = new float[total];
+            for (int i = 0; i < cellCount; i++)
+                for (int k = 0; k < cellN[i]; k++) { zb.biome[zb.off[i] + k] = cellBiome[i * nSlots + k]; zb.w[zb.off[i] + k] = cellW[i * nSlots + k]; }
+            // Coastline Ocean inflation (distance-to-Ocean, NOT height): extra Ocean-profile weight within coastFade
+            // of the actual OCEAN BIOME. Suppresses carving near the real coastline, altitude-independent.
             if (_coastFade > 0f)
+                for (int i = 0; i < cellCount; i++) zb.coastW[i] = _coastStrength * (1f - Mathf.Clamp01(oceanDist[i] / _coastFade));
+            return zb;
+        }
+
+        // The carve's per-zone blend: stored weights → blended profiles, blended mode params, and (sdf blend) the
+        // per-cell biome list + per-mode present weight, into this thread's carve buffers.
+        static void BakeBlendedProfiles(int cw4, int ox, int oz, int overlap, float s, WorldGenerator wg)
+            => ApplyZoneBlend(GetZoneBlendWeights(cw4, ox, oz, overlap, s, wg));
+
+        static void ApplyZoneBlend(ZoneBlendWeights zb)
+        {
+            int cellCount = zb.cw4 * zb.cw4;
+            EnsureBlendBuffers(cellCount);
+            for (int idx = 0; idx < cellCount; idx++) BlendCell(zb, idx, idx, cellCount);
+        }
+
+        // Size this thread's blend outputs for cellCount cells.
+        static void EnsureBlendBuffers(int cellCount)
+        {
+            if (_blendedProfs == null || _blendedProfs.Length < cellCount) _blendedProfs = new CaveProfile[cellCount];
+            if (_biomeTotW == null || _biomeTotW.Length < cellCount) _biomeTotW = new float[cellCount];
+            var pipeline = _pipeline; int pLen = pipeline.Length;
+            if (_blendMode == 1)
             {
-                var oceanProf = GetP(Heightmap.Biome.Ocean);
-                float[][]? oceanBP = biomeParams.TryGetValue(Heightmap.Biome.Ocean, out var obp) ? obp : null;
-                for (int cx4 = 0; cx4 < cw4; cx4++)
-                for (int cz4 = 0; cz4 < cw4; cz4++)
-                {
-                    int idx = cx4 * cw4 + cz4;
-                    float coastW = _coastStrength * (1f - Mathf.Clamp01(_oceanDistCells![idx] / _coastFade));
-                    if (coastW <= 0f) continue;
-                    ref var acc = ref _blendedProfs![idx];
-                    AccumulateProfile(ref acc, ref _biomeTotW![idx], in oceanProf, coastW);
-                    for (int mi = 0; mi < pLen; mi++)
-                    {
-                        float[]? mOceanP = (oceanBP != null && mi < oceanBP.Length) ? oceanBP[mi] : null;
-                        bool present = mOceanP != null;
-                        if (present) modePresentWAcc[mi * cellCount + idx] += coastW;
-                        int nP = pipeline[mi].ParamCount;
-                        int accBase = (mi * maxParamCount) * cellCount + idx;
-                        for (int pi = 0; pi < nP; pi++)
-                        {
-                            if (pi > 0 && !present) continue;
-                            float pv = (mOceanP != null && pi < mOceanP.Length) ? mOceanP[pi] : 0f;
-                            modeParamAcc[accBase + pi * cellCount] += coastW * pv;
-                        }
-                    }
-                }
+                int slotStride = cellCount * MaxBiomeSlots;
+                if (_sdfBiomeInt == null || _sdfBiomeInt.Length < slotStride) _sdfBiomeInt = new int[slotStride];
+                if (_sdfBiomeW   == null || _sdfBiomeW.Length   < slotStride) _sdfBiomeW   = new float[slotStride];
+                if (_sdfBiomeN   == null || _sdfBiomeN.Length   < cellCount)  _sdfBiomeN   = new int[cellCount];
+                if (_sdfPresentW == null || _sdfPresentW.Length < pLen * cellCount) _sdfPresentW = new float[pLen * cellCount];
             }
-
-            // (River protection is NOT done here — injecting biome weight interacts with per-zone biome
-            // sampling + normalization and seams at zone boundaries. It's applied directly in FillPhase1 as a
-            // per-column crossfade of our deviation back toward vanilla, keyed on GetRiverWeight. See RiverFac.)
-
-            // ── Step 3: Normalize ─────────────────────────────────────────────────────
-            // NOTE: these scratch spans are allocated ONCE here, not inside the loops below.
-            // stackalloc inside a loop is not freed per-iteration — it accumulates until the
-            // method returns, so a per-cell/per-mode stackalloc overflows the stack at fine
-            // coarseXZ (cellCount grows as (bw/CellVox)²). maxParamCount bounds every mode's nP.
-            Span<float> paramAcc    = stackalloc float[maxParamCount > 0 ? maxParamCount : 1];
-            Span<float> paramResult = stackalloc float[maxParamCount > 0 ? maxParamCount : 1];
-            for (int idx = 0; idx < cellCount; idx++)
+            // bkModeParams sized [pipelineIdx][paramIdx][cellIdx]
+            if (_cb.bkModeParams == null || _cb.bkModeParams.Length < pLen) _cb.bkModeParams = new float[pLen][][];
+            for (int mi = 0; mi < pLen; mi++)
             {
-                ref var p = ref _blendedProfs![idx];
-                float tw = _biomeTotW![idx];
-                NormalizeProfile(ref p, tw);
-                float rcp = tw > 0f ? 1f / tw : 0f;
+                int nP = pipeline[mi].ParamCount;
+                if (_cb.bkModeParams[mi] == null || _cb.bkModeParams[mi].Length < nP) _cb.bkModeParams[mi] = new float[nP][];
+                for (int pi = 0; pi < nP; pi++)
+                    if (_cb.bkModeParams[mi][pi] == null || _cb.bkModeParams[mi][pi].Length < cellCount)
+                        _cb.bkModeParams[mi][pi] = new float[cellCount];
+            }
+        }
+
+        [ThreadStatic] static float[]? _blendAcc, _blendPresent, _blendParamAcc, _blendParamRes;
+
+        // ONE cell of the blend: stored weights of zone cell `src` → blended profile, totW, mode params and (sdf blend)
+        // the biome list + per-mode present weight, written to this thread's blend outputs at cell `dst` (stride cellCount).
+        // Per cell: each contributing biome (slot order), then the coast Ocean weight, then normalize.
+        static void BlendCell(ZoneBlendWeights zb, int src, int dst, int cellCount)
+        {
+            var profs = _biomeProfiles;
+            CaveProfile GetP(Heightmap.Biome b) => profs.TryGetValue(b, out var p) ? p : CaveProfile.Default;
+            var pipeline = _pipeline; int pLen = pipeline.Length;
+            var biomeParams = _biomeParams;
+            bool sdfBlend = _blendMode == 1;
+            int maxParamCount = 1;
+            for (int mi = 0; mi < pLen; mi++) if (pipeline[mi].ParamCount > maxParamCount) maxParamCount = pipeline[mi].ParamCount;
+            var acc2 = _blendAcc; if (acc2 == null || acc2.Length < pLen * maxParamCount) _blendAcc = acc2 = new float[pLen * maxParamCount];
+            var presentAcc = _blendPresent; if (presentAcc == null || presentAcc.Length < pLen) _blendPresent = presentAcc = new float[Math.Max(pLen, 1)];
+            var paramAcc = _blendParamAcc; if (paramAcc == null || paramAcc.Length < maxParamCount) _blendParamAcc = paramAcc = new float[maxParamCount];
+            var paramResult = _blendParamRes; if (paramResult == null || paramResult.Length < maxParamCount) _blendParamRes = paramResult = new float[maxParamCount];
+            Array.Clear(acc2, 0, pLen * maxParamCount);
+            Array.Clear(presentAcc, 0, pLen);
+            _blendedProfs![dst] = new CaveProfile(); _biomeTotW![dst] = 0f;
+            if (sdfBlend) _sdfBiomeN![dst] = 0;
+
+            void Add(float[][]? bParams, in CaveProfile prof, float w)
+            {
+                AccumulateProfile(ref _blendedProfs![dst], ref _biomeTotW![dst], in prof, w);
                 for (int mi = 0; mi < pLen; mi++)
                 {
-                    int nP = pipeline[mi].ParamCount;
-                    int accBase = (mi * maxParamCount) * cellCount + idx;
-                    float presentW = modePresentWAcc[mi * cellCount + idx];
-                    if (sdfBlend) _sdfPresentW![mi * cellCount + idx] = presentW;
-                    // Gather per-param accumulated sums into the reused scratch spans (hoisted above).
-                    for (int pi = 0; pi < nP; pi++) paramAcc[pi] = modeParamAcc[accBase + pi * cellCount];
-                    ModeDefinition.BlendParams(paramResult, paramAcc, tw, presentW, nP);
-                    for (int pi = 0; pi < nP; pi++) _cb.bkModeParams![mi][pi][idx] = paramResult[pi];
+                    float[]? mBiomeP = (bParams != null && mi < bParams.Length) ? bParams[mi] : null;
+                    bool present = mBiomeP != null;
+                    if (present) presentAcc[mi] += w;
+                    int nP = pipeline[mi].ParamCount, b0 = mi * maxParamCount;
+                    for (int pi = 0; pi < nP; pi++)
+                    {
+                        if (pi > 0 && !present) continue; // absent biomes only dilute amplitude
+                        acc2[b0 + pi] += w * ((mBiomeP != null && pi < mBiomeP.Length) ? mBiomeP[pi] : 0f);
+                    }
                 }
             }
+            for (int j = zb.off[src], k = 0; j < zb.off[src + 1]; j++, k++)
+            {
+                int biomeInt = zb.biome[j]; float w = zb.w[j];
+                Add(biomeParams.TryGetValue((Heightmap.Biome)biomeInt, out var bp) ? bp : null, GetP((Heightmap.Biome)biomeInt), w);
+                if (sdfBlend && k < MaxBiomeSlots)
+                {
+                    _sdfBiomeInt![dst * MaxBiomeSlots + k] = biomeInt;
+                    _sdfBiomeW  ![dst * MaxBiomeSlots + k] = w;
+                    _sdfBiomeN![dst] = k + 1;
+                }
+            }
+            if (zb.coastW[src] > 0f)
+                Add(biomeParams.TryGetValue(Heightmap.Biome.Ocean, out var obp) ? obp : null, GetP(Heightmap.Biome.Ocean), zb.coastW[src]);
 
+            float tw = _biomeTotW[dst];
+            NormalizeProfile(ref _blendedProfs[dst], tw);
+            for (int mi = 0; mi < pLen; mi++)
+            {
+                int nP = pipeline[mi].ParamCount, b0 = mi * maxParamCount;
+                float presentW = presentAcc[mi];
+                if (sdfBlend) _sdfPresentW![mi * cellCount + dst] = presentW;
+                for (int pi = 0; pi < nP; pi++) paramAcc[pi] = acc2[b0 + pi];
+                ModeDefinition.BlendParams(paramResult, paramAcc, tw, presentW, nP);
+                for (int pi = 0; pi < nP; pi++) _cb.bkModeParams![mi][pi][dst] = paramResult[pi];
+            }
         }
     }
 

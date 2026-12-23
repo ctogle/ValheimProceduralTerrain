@@ -139,10 +139,7 @@ namespace ProceduralTerrain
             // per-zone) by majority vote over columns — per-column detection flips at the vanilla↔composed midpoint and
             // makes a discontinuity RING at the location edge. One base per zone → no intra-zone flip.
             bool composedBased = false;
-            // The REAL top surface (bake top crossing → this zone's live carve → ComposedSurfaceHeight, which was
-            // measured 1-13 m off). Same source order as SpawnLocationPatch, so pad and location agree.
-            static float Real(float x, float z, WorldGenerator w)
-                => Plugin.TryGetBakeSurfaceY(x, z, out float y) || Plugin.TrySampleSurfaceY(x, z, out y) ? y : Plugin.ComposedSurfaceHeight(x, z, w);
+            static float Real(float x, float z, WorldGenerator w) => Plugin.RealSurfaceY(x, z, w, out _);   // same lookup as SpawnLocationPatch
             if (conform)
             {
                 int vanVotes = 0, compVotes = 0;
@@ -172,7 +169,7 @@ namespace ProceduralTerrain
                     ovr[idx] = isPad;
                     if (!isPad) { h[idx] = gwv; continue; }
                     // Vanilla flattening BLENDS the base toward the location's Y (gw = lerp(base, target, w)), and the
-                    // location now sits on the real surface, so target = Real(location centre). Recover w and blend the
+                    // location sits on LocationSurfaceY (composed), so target = that at its centre. Recover w and blend the
                     // REAL surface toward target by the same amount: inside the pad = exactly the location's Y, edges
                     // fade into PT. (Adding the raw modifier to the real surface counted the lift twice: measured
                     // +1-2.6 m around the spawn temple.) No nearby location / degenerate target → old additive rule.
@@ -181,7 +178,7 @@ namespace ProceduralTerrain
                     foreach (var (lp, extR) in Plugin._locationPositions)
                     {
                         float dx = lp.x - wx, dz = lp.y - wz, d = dx * dx + dz * dz, reach = extR * 2f + Plugin.LocFadeR;
-                        if (d < bestD && d <= reach * reach) { bestD = d; target = Real(lp.x, lp.y, wg); }
+                        if (d < bestD && d <= reach * reach) { bestD = d; target = Plugin.LocationSurfaceY(lp.x, lp.y, wg); }   // the height the location was placed at (no bury configured)
                     }
                     if (!float.IsNaN(target) && Math.Abs(target - pb) > 0.25f)
                     {

@@ -1126,7 +1126,6 @@ namespace ProceduralTerrain
         // each get their own copies without allocation conflicts.
         [ThreadStatic] static float[]?       _biomeFrac;
         [ThreadStatic] static int[]?         _biomeDist;
-        [ThreadStatic] static float[]?       _oceanDistCells;   // world-unit distance to the Ocean biome per coarse cell (coastFade keys on this, not height)
         [ThreadStatic] static int[]?         _biomeBfsQ;
         [ThreadStatic] static float[]?       _biomeTotW;
         [ThreadStatic] static CaveProfile[]? _blendedProfs;
@@ -1546,48 +1545,14 @@ namespace ProceduralTerrain
                     var P = BlendedModeParams("isotropic_formation", wx, wz, wg, s);
                     if (P == null || P.Length < 20) { Log.LogWarning("[PT-isoprobe] isotropic_formation not active here (or param mismatch)."); return; }
 
-                    // ── identical param unpack + field math as IsotropicFormation.BakeColumn ──
-                    float amp = P[0], freq = P[1], warpAmp = P[2], warpFreq = P[3], vscale = P[4];
-                    float threshold = P[5], twist = P[6], twistVary = P[7], twistFq = P[8];
-                    float ampVary = P[9], ampFreq = P[10], flare = P[11], yoffset = P[12];
-                    float smoothR = P[13], gradFade = P[14], yanchor = P[15];
-                    float seaAtten = P[16], seaFade = P[17], seaLevel = P[18], baseBuffer = P[19];
-
-                    var pool = _noisePool;
-                    float warpx = pool[3].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                    float warpz = pool[4].GetNoise(wx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                    float addh;
-                    if (yanchor != 0f) addh = yanchor;
-                    else if (smoothR > 0f)
-                    {
-                        float sum = 0f;
-                        for (int dx = -1; dx <= 1; dx++)
-                        for (int dz = -1; dz <= 1; dz++)
-                            sum += GroundHeight(wx + dx * smoothR + warpx, wz + dz * smoothR + warpz, wg);
-                        addh = sum / 9f;
-                    }
-                    else addh = GroundHeight(wx + warpx, wz + warpz, wg);
-                    addh -= yoffset;
-
-                    float lamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(wx * ampFreq, wz * ampFreq, 0f)), 0f);
-                    if (gradFade > 0f) { var (_, _, gmag) = ZoneGradCache.Sample(wg, wx, wz, 128f); lamp *= 1f - Mathf.Min(1f, gmag / gradFade); }   // 128f = IsotropicFormation.GradBlurRadius default
-                    if (seaFade > 0f) { float baseSurfaceH = addh + yoffset; lamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((baseSurfaceH - seaLevel) / seaFade); }
-                    float ts = 1f + twistVary * pool[6].GetNoise(wx * twistFq, wz * twistFq, 0f);
-
-                    float Eval(float wy)
-                    {
-                        float rely = wy - addh;
-                        float sy = rely * vscale;
-                        float ang = wy * twist * ts;
-                        float c = Mathf.Cos(ang), ss = Mathf.Sin(ang);
-                        float n = pool[7].GetNoise((wx * c - wz * ss) * freq, sy * freq, (wx * ss + wz * c) * freq);
-                        float ft = Mathf.Clamp01(rely / Mathf.Max(lamp, 0.001f));
-                        float efft = threshold - flare * (4f * ft * (1f - ft));
-                        float v = rely - (n - efft) * lamp;
-                        if (baseBuffer > 0f && rely < 0f && rely > -baseBuffer) v = Mathf.Min(v, rely);
-                        return v;
-                    }
-
+                    // The formation's own column evaluation (IsotropicFormation.Prepare + Field), at the blended params.
+                    var isoMode = System.Linq.Enumerable.OfType<IsotropicFormation>(_pipeline).FirstOrDefault();
+                    float blurR = isoMode?.GradBlurRadius ?? 128f;
+                    IsotropicFormation.Column ColAt(float cx, float cz) => IsotropicFormation.Prepare(P, cx, cz, wg, blurR);
+                    var col0 = ColAt(wx, wz);
+                    float addh = col0.addh, lamp = col0.lamp;
+                    float amp = P[0], freq = P[1], warpAmp = P[2], vscale = P[4], twist = P[6], flare = P[11];
+                    float Eval(float wy) => IsotropicFormation.Field(col0, wy);
                     var sb = new System.Text.StringBuilder();
                     sb.AppendLine($"# pt_isoprobe @ world({wx:F1},{wz:F1}) addh={addh:F3} lamp={lamp:F3} amp={amp:F2} vscale={vscale:F2} freq={freq:G4} warpamp={warpAmp:F0} flare={flare:F2} twist={twist:G3} (isInt=1 rows should match bakeslice)");
                     sb.AppendLine("wy,v,isInt");
@@ -1607,34 +1572,7 @@ namespace ProceduralTerrain
                     //   topInt   = 1-voxel linear-interp crossing of v              — today's STEPPED result
                     //   topNorm  = 1-voxel linear-interp crossing of v/|∇v|         — the gradient-normalization FIX
                     // If topNorm tracks topCont (smooth) while topInt steps → normalizing isoform toward |∇|=1 fixes it.
-                    float Field(float fwx, float fwz, float fwy)
-                    {
-                        float fwarpx = pool[3].GetNoise(fwx * warpFreq, fwz * warpFreq, 0f) * warpAmp;
-                        float fwarpz = pool[4].GetNoise(fwx * warpFreq, fwz * warpFreq, 0f) * warpAmp;
-                        float faddh;
-                        if (yanchor != 0f) faddh = yanchor;
-                        else if (smoothR > 0f)
-                        {
-                            float sm = 0f;
-                            for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++)
-                                sm += GroundHeight(fwx + dx * smoothR + fwarpx, fwz + dz * smoothR + fwarpz, wg);
-                            faddh = sm / 9f;
-                        }
-                        else faddh = GroundHeight(fwx + fwarpx, fwz + fwarpz, wg);
-                        faddh -= yoffset;
-                        float flamp = Mathf.Max(amp * (1f + ampVary * pool[5].GetNoise(fwx * ampFreq, fwz * ampFreq, 0f)), 0f);
-                        if (gradFade > 0f) { var (_, _, gm) = ZoneGradCache.Sample(wg, fwx, fwz, 128f); flamp *= 1f - Mathf.Min(1f, gm / gradFade); }
-                        if (seaFade > 0f) flamp *= seaAtten + (1f - seaAtten) * Mathf.Clamp01((faddh + yoffset - seaLevel) / seaFade);
-                        float fts = 1f + twistVary * pool[6].GetNoise(fwx * twistFq, fwz * twistFq, 0f);
-                        float rely = fwy - faddh, sy = rely * vscale, ang = fwy * twist * fts;
-                        float cc = Mathf.Cos(ang), sss = Mathf.Sin(ang);
-                        float nn = pool[7].GetNoise((fwx * cc - fwz * sss) * freq, sy * freq, (fwx * sss + fwz * cc) * freq);
-                        float ft2 = Mathf.Clamp01(rely / Mathf.Max(flamp, 0.001f));
-                        float ef = threshold - flare * (4f * ft2 * (1f - ft2));
-                        float vv = rely - (nn - ef) * flamp;
-                        if (baseBuffer > 0f && rely < 0f && rely > -baseBuffer) vv = Mathf.Min(vv, rely);
-                        return vv;
-                    }
+                    float Field(float fwx, float fwz, float fwy) => IsotropicFormation.Field(ColAt(fwx, fwz), fwy);
                     // v / |∇v| (central differences, hd=0.5 voxel) — locally unit-slope, same zero set.
                     const float HD = 0.5f;
                     float FieldNorm(float nwx, float nwz, float nwy)
@@ -1665,11 +1603,7 @@ namespace ProceduralTerrain
                     for (int col = 0; col < 64; col++)
                     {
                         float cwx = wx + col * s;
-                        // caddh only for the Y scan window; Field recomputes its own addh internally
-                        float cwarpx = pool[3].GetNoise(cwx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                        float cwarpz = pool[4].GetNoise(cwx * warpFreq, wz * warpFreq, 0f) * warpAmp;
-                        float caddh = (yanchor != 0f) ? yanchor : GroundHeight(cwx + cwarpx, wz + cwarpz, wg);
-                        caddh -= yoffset;
+                        float caddh = ColAt(cwx, wz).addh;   // Y scan window only
                         float topCont = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, 0.05f * s);
                         float topInt  = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, s);
                         float topNorm = TopCross(wy => FieldNorm(cwx, wz, wy), cwx, wz, caddh, s);

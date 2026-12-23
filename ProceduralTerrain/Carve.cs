@@ -147,9 +147,9 @@ namespace ProceduralTerrain
             // FillPhase1). Serve straight from the bake using its OWN baked extent, before any of that runs.
             // This is what makes a baked world cheap per zone (previously BakeBlendedProfiles ~60ms/zone ran
             // even for baked zones because it sat above the old early-return).
-            if (Plugin._composeDumpSb == null && !_forceFreshCarve   // pt_composedump / pt_rangediff: force a fresh FillPhase1 carve instead of serving the bake
-                && (!_parallelBakeActive || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId)
-                && TryGetBakeZoneT(ox, oz, out var bakedE, ref _cp3) && bakedE.bw == bwEarly)
+            bool bakeHit = BakeServeCandidate(ox, oz, width, out var bakedE);
+            _cp3 = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (bakeHit)
             {
                 long ft0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 bool _popOk = PopulateSparseFromBake(ox, oz, bwEarly, bakedE.bh, bakedE.extLo, s, voxelFloorY, overlap);
@@ -168,7 +168,7 @@ namespace ProceduralTerrain
             // +1 guard cell on the far (+x/+z) side: interpolation needs a coarse neighbor past the
             // last owned voxel. Without it, far-edge owned voxels clamp to a flat cell when CellVox>overlap
             // (coarseMult>1), stepping vs the neighbor zone. No-op at coarseMult=1 (clamp never triggers).
-            int cw4Early = (bwEarly + CellVox - 1) / CellVox + 1;
+            int cw4Early = CarveCellCount(bwEarly);
 
             // Cheap pre-check: if no modified biome is within blend-reach of this zone, it's pure vanilla —
             // skip the supersampled blend AND all mode machinery, carve straight from the heightmap (VanillaFill).
@@ -198,9 +198,7 @@ namespace ProceduralTerrain
 
             var nearbyLocs = NearbyLocs(ox, oz, width, s);
 
-            ComputeMargins(cw4Early, s, knownVanilla, out int loMargin, out int hiMargin);
-
-            int extLo   = AlignDownY(yLo - loMargin), extHi = yHi + hiMargin;   // world-aligned coarse-Y lattice (see AlignDownY)
+            ZoneExtent(yLo, yHi, cw4Early, s, knownVanilla, out int extLo, out int extHi);   // world-aligned coarse-Y lattice (see AlignDownY)
             int bw      = width + 2 * overlap;
             int bh      = extHi - extLo + 1;
             int bufSize = bw * bh * bw;
@@ -670,18 +668,34 @@ namespace ProceduralTerrain
 
         // True when Carve's bake fast path will serve this zone (same conditions). That path uses the baked extent and
         // ignores the caller's range, so the bridge can skip ComputeYBounds (cold VanillaHeight builds, 48–357 ms).
+        // THE bake-serve decision: Carve's fast path takes it; the bridge asks it up front to skip the Y-bounds scan.
+        // pt_composedump / pt_rangediff force a fresh FillPhase1; parallel-bake workers must carve fresh.
+        static bool BakeServeCandidate(int ox, int oz, int width, out BakeZone e)
+        {
+            e = null!;
+            if (Plugin._composeDumpSb != null || _forceFreshCarve) return false;
+            if (_parallelBakeActive && System.Threading.Thread.CurrentThread.ManagedThreadId != Plugin._mainThreadId) return false;
+            return TryGetBakeZone(ox, oz, out e) && e != null && e.bw == width + 2 * _overlap;
+        }
+        // THE surface a location is placed on (and its groundwork pad levels to): composed, identical on every peer.
+        internal static float LocationSurfaceY(float x, float z, WorldGenerator? wg) => ComposedSurfaceHeight(x, z, wg);
+
+        // THE real top surface at (x,z): the bake's top crossing → this zone's live carve → the composed surface.
+        // Location placement and the groundwork pads both read it, so a pad and its location always agree.
+        internal static float RealSurfaceY(float x, float z, WorldGenerator? wg, out string src)
+        {
+            if (TryGetBakeSurfaceY(x, z, out float y)) { src = "bake"; return y; }
+            if (TrySampleSurfaceY(x, z, out y)) { src = "live"; return y; }
+            src = "composed"; return ComposedSurfaceHeight(x, z, wg);
+        }
         internal static bool WillServeFromBake(int ox, int oz, int width, out int yLo, out int yHi)
         {
             yLo = yHi = 0;
             if (!_bakeLoadAttempted) { _bakeLoadAttempted = true; LoadBakeFile(); }
-            if (Plugin._composeDumpSb != null || _forceFreshCarve) return false;
-            if (_parallelBakeActive && System.Threading.Thread.CurrentThread.ManagedThreadId != Plugin._mainThreadId) return false;
-            if (!TryGetBakeZone(ox, oz, out var e) || e == null || e.bw != width + 2 * _overlap) return false;
+            if (!BakeServeCandidate(ox, oz, width, out var e)) return false;
             yLo = e.extLo; yHi = e.extLo + e.bh;
             return true;
         }
-        static bool TryGetBakeZoneT(int ox, int oz, out BakeZone z, ref long tEnd)
-        { bool ok = TryGetBakeZone(ox, oz, out z); tEnd = System.Diagnostics.Stopwatch.GetTimestamp(); return ok; }
 
         internal static (int yLo, int yHi) ComputeYBoundsPublic(int ox, int oz, int w, float s, WorldGenerator wg)
             => ComputeYBounds(ox, oz, w, s, wg);
@@ -1030,6 +1044,13 @@ namespace ProceduralTerrain
             return nearbyLocs;
         }
 
+        // THE zone's Y extent: surface bounds widened by the blended profiles' floor/extendUp margins, on the
+        // world-aligned coarse-Y lattice. Reads this thread's _blendedProfs (call after the zone blend).
+        internal static void ZoneExtent(int yLo, int yHi, int cw4, float s, bool knownVanilla, out int extLo, out int extHi)
+        {
+            ComputeMargins(cw4, s, knownVanilla, out int loMargin, out int hiMargin);
+            extLo = AlignDownY(yLo - loMargin); extHi = yHi + hiMargin;
+        }
         static void ComputeMargins(int cw4, float s, bool knownVanilla, out int loMargin, out int hiMargin)
         {
             hiMargin = 24; loMargin = 24;
@@ -1156,16 +1177,13 @@ namespace ProceduralTerrain
             var   wg = WorldGenerator.instance;
 
             int bwZ = w + 2 * overlap;
-            int cw4 = (bwZ + CellVox - 1) / CellVox + 1;   // +1 far-side guard cell (see cw4Early note)
+            int cw4 = CarveCellCount(bwZ);   // +1 far-side guard cell (see cw4Early note)
 
             // SAME raw-field steps as Carve (shared helpers) so this neighbour's face/percol flags describe the field
             // the zone itself will carve: vanilla pre-check, blend, margins, setup, fill choice, blur.
             bool knownVanilla = IsKnownVanilla(ox, oz, w, s, wg);
             if (wg != null && !knownVanilla) BakeBlendedProfiles(cw4, ox, oz, overlap, s, wg);
-            ComputeMargins(cw4, s, knownVanilla, out int loMargin, out int hiMargin);
-
-            int extLo  = AlignDownY(yLo - loMargin);
-            int extHi  = yHi + hiMargin;
+            ZoneExtent(yLo, yHi, cw4, s, knownVanilla, out int extLo, out int extHi);
             int bhZ    = extHi - extLo + 1;
             int bufSz  = bwZ * bhZ * bwZ;
 
@@ -1284,9 +1302,10 @@ namespace ProceduralTerrain
         // Zone-grid origin (voxel coords) for a world point — MUST match how Carve/Voxheim key _sdfCache/_surfHCache
         // (origins are 64*k + gridOffset, gridOffset = ((-(int)(32/s)) mod 64); e.g. 64k+32 at s=1). The old
         // `gx - gx%64` form (offset 0) silently missed every lookup → location snapping + veg-conform no-op'd.
+        internal const int ZoneWidthVox = 64;   // PT zone width in voxels (ZoneOriginFromWorld grid)
         internal static (int ox, int oz) ZoneOriginFromWorld(float worldX, float worldZ, float s)
         {
-            const int width = 64;
+            const int width = ZoneWidthVox;
             int gridOffset = ((-(int)(32f / s)) % width + width) % width;
             int ox = (int)Math.Floor((worldX / s - gridOffset) / width) * width + gridOffset;
             int oz = (int)Math.Floor((worldZ / s - gridOffset) / width) * width + gridOffset;
@@ -1575,12 +1594,12 @@ namespace ProceduralTerrain
                 for (int cz4 = 0; cz4 < cw4; cz4++)
                 {
                     int cell = cx4 * cw4 + cz4, cbaseC = cell * ch;
-                    int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);
+                    int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);
                     float wx = (ox - overlap + cxw) * s, wz = (oz - overlap + czw) * s;
                     float hCell = heightGrid != null ? heightGrid[cxw - overlap, czw - overlap] * s
                                 : (wg != null ? GroundHeight(wx, wz, wg) : 0f);
                     _composeHCell![cell]  = hCell;
-                    for (int cyc = 0; cyc < ch; cyc++) _runSDF![cbaseC + cyc] = (extLoS2 + cyc * yStep) - hCell;
+                    InitRunColumn(_runSDF!, cbaseC, ch, extLoS2, yStep, hCell);
                 }
 
                 // Eikonal redistance is only needed if a mode in THIS zone reads the running field as a distance
@@ -2565,7 +2584,7 @@ namespace ProceduralTerrain
                         {
                             int cell = cx4 * cw4 + cz4, cbaseC = cell * ch;
                             if (_cb.bkModeParams![mi][0][cell] <= 0f) continue;
-                            int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);
+                            int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);
                             float wx = (ox0 + cxw) * s, wz = (oz0 + czw) * s;
                             // openTop STRICT biome confinement: never carve the gorge outside a biome whose profile uses
                             // this mode (chains tile 600m and would otherwise bleed into the mountains). Per-column, seam-free.
@@ -2655,7 +2674,7 @@ namespace ProceduralTerrain
                                 // NO amplitude gate here: the atrium is a network feature (biome-confined at placement),
                                 // not the per-cell sewer mode — gating it by the canal amplitude leaves holes and, where
                                 // that amplitude disagrees across a zone boundary, a seam-aligned cork.
-                                int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);
+                                int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);
                                 float wx = (ox0 + cxw) * s, wz = (oz0 + czw) * s;
                                 float ddx = wx - a.c.x, ddz = wz - a.c.z;
                                 if (ddx * ddx + ddz * ddz > aReach2) continue;
@@ -2690,7 +2709,7 @@ namespace ProceduralTerrain
                             for (int cz4 = 0; cz4 < cw4; cz4++)
                             {
                                 int cell = cx4 * cw4 + cz4;
-                                int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);   // no amplitude gate: shaft is a network feature
+                                int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);   // no amplitude gate: shaft is a network feature
                                 float wx = (ox0 + cxw) * s, wz = (oz0 + czw) * s;
                                 float dxz2 = (wx - sc.x) * (wx - sc.x) + (wz - sc.z) * (wz - sc.z);
                                 if (dxz2 > sr2) continue;
@@ -2715,7 +2734,7 @@ namespace ProceduralTerrain
                             for (int cz4 = 0; cz4 < cw4; cz4++)
                             {
                                 int cell = cx4 * cw4 + cz4;
-                                int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);
+                                int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);
                                 float wx = (ox0 + cxw) * s, wz = (oz0 + czw) * s;
                                 float dxz2 = (wx - sc.x) * (wx - sc.x) + (wz - sc.z) * (wz - sc.z);
                                 if (dxz2 > sr2) continue;
@@ -2772,7 +2791,7 @@ namespace ProceduralTerrain
                     for (int cx4 = 0; cx4 < cw4; cx4++)
                     for (int cz4 = 0; cz4 < cw4; cz4++)
                     {
-                        int cxw = Math.Min(cx4 * cvXZ, bw - 1), czw = Math.Min(cz4 * cvXZ, bw - 1);
+                        int cxw = CellVoxel(cx4, cvXZ, bw), czw = CellVoxel(cz4, cvXZ, bw);
                         var bargs = new BakeCellArgs {
                             worldX = (ox - overlap + cxw) * s, worldZ = (oz - overlap + czw) * s,
                             cx4 = cx4, cz4 = cz4, cellIdx = cx4 * cw4 + cz4, cw4 = cw4, bh = bh,
@@ -2797,8 +2816,53 @@ namespace ProceduralTerrain
                     {
                         if (_cb.bkModeParams![mi][0][cell] <= 0f) continue;   // mode inactive here
                         int halfWin = (_blendedProfs != null && cell < _blendedProfs.Length) ? Mathf.RoundToInt(_blendedProfs[cell].composeSmoothY) : 0;
-                        int cbaseF = cell * bh, cbaseC = cell * ch;
-                        float hCell = _composeHCell![cell];
+                        ComposeCellColumn(blend, k, aux, cell * bh, _runSDF!, cell * ch, ch, cvY, bh, extLoS2, yStep, _composeHCell![cell], halfWin, scale2);
+                    }
+
+                    // redistance so the next mode reads a true distance field — only when enabled
+                    // (current modes read zero-crossing elevation/normal, which don't need |grad|=1;
+                    // this per-mode pass is what makes fine coarseXZ explode, so it's off by default).
+                    SetupMark("compose");
+                    if (needsEikonal && !eikLazy) { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                    else eikDirty = true;
+                    prevMode = null;
+                }
+                if (prevMode != null) SetupMark(prevMode);
+                if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
+                { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+            }
+            SetupMark("tail");
+        }
+
+        // ── Carve geometry + surface-stage one-liners, shared by FillPhase1/setup and the composed surface ──
+        // Coarse cells across a zone of bw voxels, +1 far-side guard cell (see cw4Early).
+        internal static int CarveCellCount(int bw) => (bw + CellVox - 1) / CellVox + 1;
+        // Voxel offset (from ox−overlap) of coarse cell c, clamped to the zone's last voxel.
+        internal static int CellVoxel(int c, int cellVox, int bw) => Math.Min(c * cellVox, bw - 1);
+        // Running field init: the base column (y − hCell) over ch coarse-Y levels.
+        internal static void InitRunColumn(float[] run, int cbase, int ch, float extLoS, float yStep, float hCell)
+        { for (int cyc = 0; cyc < ch; cyc++) run[cbase + cyc] = (extLoS + cyc * yStep) - hCell; }
+        // Where carving re-solidifies: the HIGHER of the surface-relative floor and the absolute floorLevel.
+        internal static float ProfileFloorY(float effectiveH, float floorDepth, float floorLevel) => Mathf.Max(effectiveH - floorDepth, floorLevel);
+        // Full-res surface shift: move the column so its base surface lands at the exact per-column height.
+        internal static float SurfaceCorr(float hCellInterp, float effectiveH) => Plugin._surfaceFullRes ? hCellInterp - effectiveH : 0f;
+
+        // ONE final per-voxel stage: crossfade the composed field back toward the base by the profile floor fade,
+        // the river dome and the location factor. Shared by the carve and the composed surface.
+        internal static float FinalVoxel(float baseSDF, float combined, float worldY, float floorY, float profFlFade,
+            float riverSuppress, float riverDomeTop, float locFacV)
+        {
+            float _fade = profFlFade > 0f ? Mathf.Clamp01((worldY - floorY) / profFlFade) : 1f;
+            float riverFac = 1f - riverSuppress * DomeBandFactor(worldY, riverDomeTop, Plugin._riverBandFade);   // per-voxel river dome vault
+            return baseSDF + (combined - baseSDF) * locFacV * riverFac * _fade;
+        }
+
+        // ONE compose step: fold a mode's column (aux, full-res Y at cbaseF) into the running coarse field column
+        // (run at cbaseC, ch coarse-Y levels) with the mode's blend op. The carve calls this per cell; the composed
+        // surface calls it for the one cell its point lies in.
+        internal static void ComposeCellColumn(string blend, float k, float[] aux, int cbaseF, float[] run, int cbaseC,
+            int ch, int cvY, int bh, float extLoS2, float yStep, float hCell, int halfWin, float scale2)
+        {
                         for (int cyc = 0; cyc < ch; cyc++)
                         {
                             int cyf = Math.Min(cyc * cvY, bh - 1);
@@ -2814,7 +2878,7 @@ namespace ProceduralTerrain
                             // No coarse floor clamp here anymore — the profile floor is re-solidified PER COLUMN via
                             // the _fade stage (uses per-column profFlD), so it's smooth instead of coarse-cell-stepped.
                             float sdf = raw;
-                            ref float r = ref _runSDF![cbaseC + cyc];
+                            ref float r = ref run[cbaseC + cyc];
                             switch (blend)
                             {
                                 case "smoothmax": r = Plugin.SmoothMax(r, sdf, k); break;
@@ -2833,21 +2897,6 @@ namespace ProceduralTerrain
                                 default:          if (sdf < r && sdf != 0f) r = sdf; break; // "min" (SDF union, sentinel-safe)
                             }
                         }
-                    }
-
-                    // redistance so the next mode reads a true distance field — only when enabled
-                    // (current modes read zero-crossing elevation/normal, which don't need |grad|=1;
-                    // this per-mode pass is what makes fine coarseXZ explode, so it's off by default).
-                    SetupMark("compose");
-                    if (needsEikonal && !eikLazy) { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
-                    else eikDirty = true;
-                    prevMode = null;
-                }
-                if (prevMode != null) SetupMark(prevMode);
-                if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
-                { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
-            }
-            SetupMark("tail");
         }
 
         // Topmost surface elevation (world units) from a coarse SDF column [baseIdx .. baseIdx+ch).
@@ -3282,67 +3331,158 @@ namespace ProceduralTerrain
         // snap a tunnel seed to the exact same point the owner did → chains tile across zones. Uses the DOMINANT
         // biome's formation params (GetBiome is a cheap global function every zone agrees on); biome param-blending
         // is skipped (the surface is ~continuous and the seed only needs a few-metre-accurate, CONSISTENT point).
+        // The composed surface = the carve's SURFACE STAGE (base + formation modes, biome/coast blend, blend op, floor
+        // fade, river protection) for the one column at (wx,wz), at the bake's XZ resolution, read as its topmost
+        // crossing. Same calls as FillPhase1 — stored zone blend weights → BlendCell → BakeColumnSdfBlend/BakeColumn
+        // → ComposeCellColumn → FinalVoxel — run on this thread's composed buffers (swapped in, then restored), so it
+        // is safe to call from inside a carve. Locations ride on it; cave seeds/atriums/depth bands anchor to it.
+        // Excludes the cave modes (tunnels/strata/blobs/...), groundwork and location protection by design.
+        struct BlendCtx
+        {
+            public CaveProfile[]? profs; public float[]? totW, sdfW, presentW; public int[]? sdfInt, sdfN;
+            public CarveBuffers cb;
+            public static BlendCtx Capture() => new BlendCtx { profs = _blendedProfs, totW = _biomeTotW, sdfW = _sdfBiomeW,
+                presentW = _sdfPresentW, sdfInt = _sdfBiomeInt, sdfN = _sdfBiomeN, cb = _cb };
+            public void Install() { _blendedProfs = profs; _biomeTotW = totW; _sdfBiomeW = sdfW; _sdfPresentW = presentW;
+                _sdfBiomeInt = sdfInt; _sdfBiomeN = sdfN; _cb = cb; }
+        }
+        [ThreadStatic] static BlendCtx _composedCtx;
+        [ThreadStatic] static float[]? _composedRun, _composedBuf;
+
+        // The carve cell (bake XZ resolution) a world point falls in, blended into this thread's blend outputs at
+        // cell 0. Callers must have swapped in their own BlendCtx and set the coarse override (see below).
+        static void BlendPointIntoCell0(float wx, float wz, float s, int overlap, WorldGenerator wg, out float cellX, out float cellZ)
+            => BlendPointIntoCell0(wx, wz, s, overlap, wg, out cellX, out cellZ, out _, out _, out _);
+        // Also returns the zone's knownVanilla flag and (when not vanilla) its canonical Y extent, as the carve has them.
+        static void BlendPointIntoCell0(float wx, float wz, float s, int overlap, WorldGenerator wg, out float cellX, out float cellZ,
+            out bool knownVanilla, out int extLo, out int extHi)
+        {
+            int cellVox = CellVox;
+            var (ox, oz) = ZoneOriginFromWorld(wx, wz, s);
+            int bw = ZoneWidthVox + 2 * overlap;
+            int cw4 = CarveCellCount(bw);
+            extLo = extHi = 0;
+            knownVanilla = IsKnownVanilla(ox, oz, ZoneWidthVox, s, wg);
+            int cx4 = Mathf.Clamp(Mathf.RoundToInt((wx / s - (ox - overlap)) / cellVox), 0, cw4 - 1);
+            int cz4 = Mathf.Clamp(Mathf.RoundToInt((wz / s - (oz - overlap)) / cellVox), 0, cw4 - 1);
+            cellX = (ox - overlap + CellVoxel(cx4, cellVox, bw)) * s; cellZ = (oz - overlap + CellVoxel(cz4, cellVox, bw)) * s;
+            var zb = GetZoneBlendWeights(cw4, ox, oz, overlap, s, wg);
+            if (!knownVanilla)
+            {
+                if (!zb.extentSet)   // zone-wide margins need the whole zone's blended profiles, once per stored zone
+                {
+                    ApplyZoneBlend(zb);
+                    var (yLo, yHi) = ComputeYBounds(ox, oz, ZoneWidthVox, s, wg);
+                    ZoneExtent(yLo, yHi, cw4, s, false, out zb.extLo, out zb.extHi);
+                    zb.extentSet = true;
+                }
+                extLo = zb.extLo; extHi = zb.extHi;
+            }
+            EnsureBlendBuffers(1);
+            BlendCell(zb, cx4 * cw4 + cz4, 0, 1);
+        }
+
+        // The carve's blend at a world point, copied out (diagnostics: pt_probe, pt_isoprobe).
+        internal sealed class PointBlend
+        {
+            public List<(Heightmap.Biome biome, float w)> biomes = new();
+            public float coastW, totW; public CaveProfile prof; public float[][] modeParams = null!;
+        }
+        internal static PointBlend BlendAt(float wx, float wz, WorldGenerator wg)
+        {
+            float s = ActiveScale();
+            int savedOverride = _coarseOverrideXZ;
+            var saved = BlendCtx.Capture();
+            _composedCtx.Install();
+            _coarseOverrideXZ = Math.Max(_bakeCoarseXZ, 1);
+            try
+            {
+                BlendPointIntoCell0(wx, wz, s, _overlap, wg, out _, out _);
+                var r = new PointBlend { totW = _biomeTotW![0], prof = _blendedProfs![0] };
+                float sum = 0f;
+                if (_blendMode == 1)
+                    for (int k = 0; k < _sdfBiomeN![0]; k++) { r.biomes.Add(((Heightmap.Biome)_sdfBiomeInt![k], _sdfBiomeW![k])); sum += _sdfBiomeW[k]; }
+                r.coastW = r.totW - sum;
+                var pipe = _pipeline;
+                r.modeParams = new float[pipe.Length][];
+                for (int mi = 0; mi < pipe.Length; mi++)
+                {
+                    int nP = pipe[mi].ParamCount; r.modeParams[mi] = new float[nP];
+                    for (int pi = 0; pi < nP; pi++) r.modeParams[mi][pi] = _cb.bkModeParams![mi][pi][0];
+                }
+                return r;
+            }
+            finally { _composedCtx = BlendCtx.Capture(); saved.Install(); _coarseOverrideXZ = savedOverride; }
+        }
+
         internal static float ComposedSurfaceHeight(float wx, float wz, WorldGenerator? wg)
         {
             if (wg == null) return 0f;
-            float h = GroundHeight(wx, wz, wg);
-            var pool = _noisePool;
-            if (pool == null || pool.Length < 8) return h;
-            if (!_biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp)) return h;
-            var pipe = _pipeline;
-            float h0 = h; IsotropicFormation.Column col = default; bool haveCol = false; string colBlend = "";
-            for (int k = 0; k < pipe.Length; k++)
+            float h0 = GroundHeight(wx, wz, wg);
+            if (_noisePool == null || _noisePool.Length < 8) return h0;
+            float s = ActiveScale();
+            int overlap = _overlap;
+            int savedOverride = _coarseOverrideXZ;
+            var saved = BlendCtx.Capture();
+            _composedCtx.Install();
+            int savedOverrideY = _coarseOverrideY;
+            _coarseOverrideXZ = Math.Max(_bakeCoarseXZ, 1);   // the bake's resolution, whatever carve this thread is in
+            _coarseOverrideY  = Math.Max(_bakeCoarseY, 1);
+            try
             {
-                if (!(pipe[k] is IsotropicFormation iso)) continue;
-                int mi = pipe[k].PipelineIndex;
-                if (mi < 0 || mi >= bp.Length) continue;
-                var P = bp[mi];
-                if (P == null || P.Length < 20) continue;
-                if (P[0] <= 0f) continue;
-                // Same column evaluation as the generator (IsotropicFormation.BakeColumn); take its TOPMOST crossing.
-                col = IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius); haveCol = true; colBlend = iso.Blend;
-                float top = IsotropicFormation.TopSurface(col);
-                // Compose like the carve does (running field = y - h0, then the mode's blend op): "min" = SDF union
-                // (solid where either is) → topmost solid = max(base, formation); "max" = intersection → min of the two.
-                h = colBlend == "min" ? Mathf.Max(h0, top) : colBlend == "max" ? Mathf.Min(h0, top) : top;
-            }
-            // RIVER PROTECTION, as the carve applies it (FillPhase1): bufVal = base + (combined - base) * riverFac(y),
-            // riverFac = 1 - suppress * DomeBandFactor(y, domeTop, bandFade), base = y - h0. Find that field's top crossing.
-            if (haveCol && col.active)
-            {
+                BlendPointIntoCell0(wx, wz, s, overlap, wg, out float cellX, out float cellZ, out bool knownVanilla, out int extLo, out int extHi);
+                float effH = Plugin._canvasInjection ? h0 : HeightmapMode.ApplyAll(h0, wx, wz, wg);
+                if (knownVanilla) return effH;   // the carve skips all mode machinery here (VanillaFill)
+
+                int bh = extHi - extLo + 1;   // the zone's canonical extent, as the carve builds it
+                float extLoS = extLo * s;
+                var run = _composedRun; if (run == null || run.Length < bh) _composedRun = run = new float[bh];
+                var buf = _composedBuf; if (buf == null || buf.Length < bh) _composedBuf = buf = new float[bh];
+                float hCell = GroundHeight(cellX, cellZ, wg);
+                InitRunColumn(run, 0, bh, extLoS, s, hCell);
+
+                var pipe = _pipeline; int pLen = pipe.Length;
+                if (_cb.bkModeAux == null || _cb.bkModeAux.Length < pLen) _cb.bkModeAux = new float[pLen][][];
+                if (_cb.bkModeBaseline == null || _cb.bkModeBaseline.Length < pLen) _cb.bkModeBaseline = new float[pLen][];
+                float scale2 = _scale ?? 1f;
+                var args = new BakeCellArgs { worldX = cellX, worldZ = cellZ, cx4 = 0, cz4 = 0, cellIdx = 0, cw4 = 1, bh = bh,
+                                              s = s, extLoS = extLoS, wg = wg };
+                bool any = false;
+                foreach (var mode in pipe)
+                {
+                    if (!(mode is IsotropicFormation)) continue;
+                    int mi = mode.PipelineIndex;
+                    if (mi < 0 || _cb.bkModeParams![mi][0][0] <= 0f) continue;   // amplitude gate, as the compose
+                    if (_cb.bkModeAux[mi] == null || _cb.bkModeAux[mi].Length == 0) _cb.bkModeAux[mi] = new float[1][];
+                    if (_cb.bkModeAux[mi][0] == null || _cb.bkModeAux[mi][0].Length < bh) _cb.bkModeAux[mi][0] = new float[bh];
+                    if (_cb.bkModeBaseline[mi] == null) _cb.bkModeBaseline[mi] = new float[1];
+                    if (_blendMode == 1) BakeColumnSdfBlend(mode, ref _cb, in args, 1);
+                    else                 mode.BakeColumn(ref _cb, in args);
+                    int halfWin = Mathf.RoundToInt(_blendedProfs![0].composeSmoothY);
+                    ComposeCellColumn(mode.Blend, mode.BlendK * scale2, _cb.bkModeAux[mi][0], 0, run, 0, bh, 1, bh, extLoS, s, hCell, halfWin, scale2);
+                    any = true;
+                }
+                if (!any) return effH;
+
+                var prof = _blendedProfs![0];
+                float floorY = ProfileFloorY(effH, prof.floorDepth, prof.floorLevel);
                 RiverColumn(wx, wz, wg, out float rs, out float rdt);
-                if (rs > 0f) h = RiverTopSurface(col, colBlend, h0, h, rs, rdt);
+                for (int cy = 0; cy < bh; cy++)
+                {
+                    float worldY = extLoS + cy * s, baseSDF = worldY - effH;
+                    float combined = run[cy] + SurfaceCorr(hCell, effH);
+                    buf[cy] = FinalVoxel(baseSDF, combined, worldY, floorY, prof.floorFade, rs, rdt, 1f);
+                }
+                return SurfaceElevation(buf, 0, bh, extLoS, s);
             }
-            // canvas on → heightmap modes are already in GroundHeight (m_baseHeights = patched GetBiomeHeight); canvas
-            // off → compose them here. Either way ComposedSurfaceHeight = vanilla + caldera + isoform, no double.
-            return Plugin._canvasInjection ? h : HeightmapMode.ApplyAll(h, wx, wz, wg);
+            finally
+            {
+                _composedCtx = BlendCtx.Capture();
+                saved.Install();
+                _coarseOverrideXZ = savedOverride; _coarseOverrideY = savedOverrideY;
+            }
         }
 
-        // Top crossing of base + (formation - base) * riverFac(y), scanning down from above both surfaces.
-        static float RiverTopSurface(IsotropicFormation.Column c, string blend, float h0, float hIso, float rs, float rdt)
-        {
-            float fade = Plugin._riverBandFade;
-            float F(float y)
-            {
-                float b = y - h0, f = IsotropicFormation.Field(c, y);
-                float comb = blend == "min" ? Mathf.Min(b, f) : blend == "max" ? Mathf.Max(b, f) : f;
-                return b + (comb - b) * (1f - rs * DomeBandFactor(y, rdt, fade));
-            }
-            float hi = Mathf.Max(hIso, h0) + 4f, lo = Mathf.Min(hIso, h0) - 4f;
-            float prevY = hi, prev = F(hi);
-            for (float y = hi - 0.5f; y >= lo; y -= 0.5f)
-            {
-                float f = F(y);
-                if (prev > 0f && f <= 0f)
-                {
-                    float a = y, b2 = prevY;   // a solid, b2 air
-                    for (int j = 0; j < 12; j++) { float m = (a + b2) * 0.5f; if (F(m) <= 0f) a = m; else b2 = m; }
-                    return (a + b2) * 0.5f;
-                }
-                prev = f; prevY = y;
-            }
-            return h0;
-        }
 
         // Fast path for zones with NO active modes (vanilla / Ocean / any unmodified biome): fill buf with the
         // base-ground SDF per column directly from Voxheim's heights (groundwork already baked into heightGrid) —
@@ -3379,25 +3519,16 @@ namespace ProceduralTerrain
         // (weight≈1) and tapers to the waterline at the banks → an arch/dome cross-section instead of a flat slab
         // with shelves. The per-voxel band factor then fades protection out above that per-column dome top.
         // Top crossing of base + (formation - base) * riverFac(y), scanning down from above both surfaces.
-        // DEBUG (pt_surfcmp): every sign crossing of the composed isoform column, top-down, over [h0-80, h0+80],
-        // plus the dominant biome of the 8 neighbours at 32m (is this point near a biome edge the carve blends?).
+        // DEBUG (pt_surfcmp): base height, the carve's blend weights at this point, and the biome 32m out in 8 directions.
         internal static string ComposedColumnDiag(float wx, float wz, WorldGenerator wg)
         {
             var sb = new System.Text.StringBuilder();
             float h0 = GroundHeight(wx, wz, wg);
             sb.Append($"h0={h0:F1}");
-            if (_noisePool != null && _biomeParams.TryGetValue(wg.GetBiome(wx, wz), out var bp))
-                foreach (var m in _pipeline)
-                {
-                    if (!(m is IsotropicFormation iso)) continue;
-                    int mi = m.PipelineIndex; if (mi < 0 || mi >= bp.Length) continue;
-                    var P = bp[mi]; if (P == null || P.Length < 20 || P[0] <= 0f) continue;
-                    var c = IsotropicFormation.Prepare(P, wx, wz, wg, iso.GradBlurRadius);
-                    sb.Append($" iso[{mi}] active={c.active} top={IsotropicFormation.TopSurface(c):F1} x=");
-                    float prev = IsotropicFormation.Field(c, h0 + 80f);
-                    for (float y = h0 + 79.5f; y >= h0 - 80f; y -= 0.5f)
-                    { float f = IsotropicFormation.Field(c, y); if ((prev > 0f) != (f > 0f)) sb.Append($"{(f > 0f ? "^" : "v")}{y:F1} "); prev = f; }
-                }
+            var pb = BlendAt(wx, wz, wg);
+            sb.Append(" blend=");
+            foreach (var (biome, w) in pb.biomes) sb.Append($"{biome}:{w / pb.totW:F2} ");
+            if (pb.coastW > 1e-6f) sb.Append($"coast:{pb.coastW / pb.totW:F2} ");
             sb.Append(" nb=");
             for (int k = 0; k < 8; k++) { float a = k * Mathf.PI / 4f; sb.Append(wg.GetBiome(wx + 32f * Mathf.Cos(a), wz + 32f * Mathf.Sin(a))).Append(','); }
             return sb.ToString();
@@ -3645,7 +3776,7 @@ namespace ProceduralTerrain
                 // floorY = where carving re-solidifies. Take the HIGHER of the surface-relative floor and the
                 // ABSOLUTE floorLevel (e.g. sea level), so carving can't go below floorLevel. floorFade softens
                 // the band above it. Per-voxel (the fade below), so it clamps only the bottom — not the whole column.
-                float floorY = Mathf.Max(effectiveH - profFlD, profFlLvl);
+                float floorY = ProfileFloorY(effectiveH, profFlD, profFlLvl);
                 bool dumpCol = Plugin._composeDumpSb != null && gx == Plugin._composeDumpVX && gz == Plugin._composeDumpVZ;
                 if (dumpCol) Plugin._composeDumpSb!.AppendLine($"# col gx={gx} gz={gz} effectiveH={effectiveH:F3} floorY={floorY:F2} profFlFade={profFlFade:F2}\nworldY,baseSDF,pathB,surfCorr,modeFloor,buf");
                 for (int cy = 0; cy < bh; cy++)
@@ -3675,8 +3806,7 @@ namespace ProceduralTerrain
                         // (effectiveH), while the 3D SDF deltas (blobs/tunnels) ride along at correct relative depth.
                         // This is the general version of the surface-anchored baselineCorr — kills surface terracing
                         // even when 3D modes share the zone (so heightmap features stay smooth under blobs/tunnels).
-                        if (Plugin._surfaceFullRes)
-                            combined += BL(_composeHCell!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz) - effectiveH;
+                        combined += SurfaceCorr(BL(_composeHCell!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz), effectiveH);
                         dSurf = combined;
                         // PER-MODE floor, applied PER COLUMN: bilinear the per-cell floor Y and intersect the carve with
                         // the half-space above it. Smooth (no coarse-cell terraces) because the floor height is BL'd per
@@ -3694,12 +3824,10 @@ namespace ProceduralTerrain
                         };
                         foreach (var mode in pipeline) mode.ComputeVoxel(ref combined, in vox);
                     }
-                    float _fade = profFlFade > 0f ? Mathf.Clamp01((worldY - floorY) / profFlFade) : 1f;
-                    float riverFac = 1f - riverSuppress * DomeBandFactor(worldY, riverDomeTop, Plugin._riverBandFade);   // per-voxel river dome vault
                     float locFacV  = Plugin._locDomeHeight > 0f                                   // per-voxel location dome (else full-column locFac)
                                    ? 1f - locSuppress * DomeBandFactor(worldY, locDomeTop, Plugin._locBandFade)
                                    : locFac;
-                    float bufVal = baseSDF + (combined - baseSDF) * locFacV * riverFac * _fade;
+                    float bufVal = FinalVoxel(baseSDF, combined, worldY, floorY, profFlFade, riverSuppress, riverDomeTop, locFacV);
                     buf[(cx * bh + cy) * bw + cz] = bufVal;
                     if (dumpCol) Plugin._composeDumpSb!.AppendLine($"{worldY:F0},{baseSDF:F3},{dPathB:F3},{dSurf:F3},{dFloor:F3},{bufVal:F3}");
                 }
@@ -4041,24 +4169,25 @@ namespace ProceduralTerrain
             typeof(ZoneSystem).GetMethod("SpawnLocation",
                 BindingFlags.NonPublic | BindingFlags.Instance);
 
+        // The ONE placement height (spawn patch + pt_surfcmp report): composed top surface minus bury depth.
+        internal static float PlacementY(string? prefab, Vector3 pos, WorldGenerator wg, out float bury)
+        {
+            bury = prefab != null && Plugin._buryByHash.Count > 0
+                ? Plugin.BuryDepth(StringExtensionMethods.GetStableHashCode(prefab), pos) : 0f;
+            return Plugin.LocationSurfaceY(pos.x, pos.z, wg) - bury;
+        }
+
         static void Prefix(ZoneSystem.ZoneLocation location, ref Vector3 pos)
         {
             var wg = WorldGenerator.instance;
             if (wg == null) return;
             if (!Plugin._conformLocations) return;                   // off → pure vanilla Y (XZ never changes either way)
             // Conform the prefab onto the composed top surface (UP and DOWN — so a ruin drops INTO a caldera bowl), minus
-            // its bury depth ([Location] bury; 0 for unlisted types). ComposedSurfaceHeight (exact, per-point,
-            // seam-accurate) — NOT ComposedSurfaceSample, which steps up toward the dominant biome at seams.
-            float bury = location != null && Plugin._buryByHash.Count > 0
-                ? Plugin.BuryDepth(StringExtensionMethods.GetStableHashCode(location.m_prefabName), pos) : 0f;
-            // Surface source, best first: the BAKE's top crossing (the real carved field, what FarLands uses) → this
-            // zone's live carve surface → ComposedSurfaceHeight (approximate: measured 1-13 m off, usually high).
-            string src;
-            float top;
-            if (Plugin.TryGetBakeSurfaceY(pos.x, pos.z, out top)) src = "bake";
-            else if (Plugin.TrySampleSurfaceY(pos.x, pos.z, out top)) src = "live";
-            else { top = Plugin.ComposedSurfaceHeight(pos.x, pos.z, wg); src = "composed"; }
-            pos.y = top - bury;
+            // its bury depth ([Location] bury; 0 for unlisted types). COMPOSED ONLY: the piece heights are saved by
+            // whichever peer generates the zone, and every peer must agree on them — the bake / live carve differ per
+            // peer (a dedicated server has no bake loaded and its live carve is coarse), composed is the same everywhere.
+            pos.y = PlacementY(location?.m_prefabName, pos, wg, out float bury);
+            const string src = "composed";
             Plugin.Log.LogInfo($"[PT-locplace] {location?.m_prefabName} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} src={src}{(bury > 0f ? $" bury={bury:F1}" : "")}");
         }
     }
