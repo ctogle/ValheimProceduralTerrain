@@ -764,7 +764,7 @@ namespace ProceduralTerrain
             biomeMask = mask;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try { return LocationVoronoi.GetNetwork(Plugin._corridorSteiner, Plugin._corridorClearance,
-                                              covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, mask); }
+                                              covP, mergeP, minClr, minDP, RiverWaterLevel, inlandGoal, mask, mi); }
             finally { _netMs += TsMs(t0, System.Diagnostics.Stopwatch.GetTimestamp()); }
         }
 
@@ -1583,6 +1583,7 @@ namespace ProceduralTerrain
                 { _composeHCell = new float[cellCount]; }
                 if (_composeModeFloorY == null || _composeModeFloorY.Length < cellCount) _composeModeFloorY = new float[cellCount];
                 for (int c = 0; c < cellCount; c++) _composeModeFloorY[c] = NoModeFloor;   // reset per zone; modes record their per-cell floor during the aux passes
+                _composeInHValid = false;   // set per mode once _composeInH holds that mode's incoming surface
                 float scale2  = _scale ?? 1f;
                 float extLoS2 = extLo * s;
                 float xzStep  = cvXZ * s;                        // XZ world spacing
@@ -1795,7 +1796,7 @@ namespace ProceduralTerrain
                         // function of x,z, identical in every zone. Snapping the seed/walk to this (tile mode) makes
                         // the whole chain a pure global function → every zone regenerates it identically and carves
                         // its slice → full-length cross-zone tunnels, following the REAL surface (no vanilla bias).
-                        float GH(float wx, float wz) => ComposedSurfaceHeight(wx, wz, wg);
+                        float GH(float wx, float wz) => ComposedSurfaceHeight(wx, wz, wg, mi);
 
                         // (1) In-field test: is a world point (plus the gradient stencil ±h) fully inside
                         // the input field this zone actually covers? SampleD clamps out-of-range reads,
@@ -1871,9 +1872,9 @@ namespace ProceduralTerrain
                                 // N from its gradient. Accuracy is VERIFIED via the occlusion overlay (purple must poke
                                 // out of the terrain). ComposedSurfaceHeight returns the OUTER surface, so no openAbove needed.
                                 if (lk != lk0) continue;
-                                float ghc = ComposedSurfaceSample(px, pz, wg);
-                                float ggx = (ComposedSurfaceSample(px+h,pz,wg) - ComposedSurfaceSample(px-h,pz,wg)) / (2f*h);
-                                float ggz = (ComposedSurfaceSample(px,pz+h,wg) - ComposedSurfaceSample(px,pz-h,wg)) / (2f*h);
+                                float ghc = ComposedSurfaceSample(px, pz, wg, mi);
+                                float ggx = (ComposedSurfaceSample(px+h,pz,wg,mi) - ComposedSurfaceSample(px-h,pz,wg,mi)) / (2f*h);
+                                float ggz = (ComposedSurfaceSample(px,pz+h,wg,mi) - ComposedSurfaceSample(px,pz-h,wg,mi)) / (2f*h);
                                 nx = -ggx; ny = 1f; nz = -ggz;
                                 float nl = Mathf.Sqrt(nx*nx+ny*ny+nz*nz); if (nl < 1e-4f) continue; nx/=nl; ny/=nl; nz/=nl;
                                 ctr = new Vector3(px, ghc, pz);
@@ -2434,7 +2435,7 @@ namespace ProceduralTerrain
                                         float H(int kq) { uint x = hh + (uint)kq * 2654435761u; x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; return x / 4294967295f; }
 
                                         float floorY = RiverWaterLevel;
-                                        float surfH = ComposedSurfaceSample(apos.x, apos.y, wg);   // COMPOSED surface (vanilla + formation), not vanilla GroundHeight → dome sized to the real walkable surface + breach reaches it
+                                        float surfH = ComposedSurfaceSample(apos.x, apos.y, wg, mi);   // COMPOSED surface as this mode sees it, not vanilla GroundHeight → dome sized to the real walkable surface + breach reaches it
                                         float depth = surfH - floorY;
                                         if (depth < Mathf.Max(atriumMinD, 1f)) continue;             // no overburden → skip
                                         float domeH = depth * Mathf.Clamp01(atriumFill <= 0f ? 0.85f : atriumFill);
@@ -2757,11 +2758,14 @@ namespace ProceduralTerrain
 
                     bool anchored = mode.SurfaceAnchored;
 
-                    if (anchored)
-                    {
-                        // composed-surface elevation (zero-crossing of the running field) per cell...
+                    // composed-surface elevation (zero-crossing of the running field) per cell: the mode's incoming
+                    // surface — the anchor for surface-anchored modes and the depth reference for depth-banded ones.
+                    if (anchored || mode.ReadsIncomingSurface)
                         for (int cell = 0; cell < cellCount; cell++)
                             _composeInH![cell] = SurfaceElevation(_runSDF!, cell * ch, ch, extLoS2, yStep);
+                    _composeInHValid = true;
+                    if (anchored)
+                    {
                         // DIAGNOSTIC: how far the incoming (composed) surface departs from the bare base
                         // ground. >0 ⇒ this mode is conforming to PRIOR modes (composition working);
                         // ~0 ⇒ it's only seeing vanilla ground (wiring bug). Logged once per mode/zone.
@@ -2849,6 +2853,10 @@ namespace ProceduralTerrain
 
         // ONE final per-voxel stage: crossfade the composed field back toward the base by the profile floor fade,
         // the river dome and the location factor. Shared by the carve and the composed surface.
+        // Per-mode floor: intersect the carve with the half-space above the (column-interpolated) floor Y.
+        internal static float ModeFloorClamp(float combined, float worldY, float modeFloorY)
+            => modeFloorY > -1e8f ? Math.Min(combined, worldY - modeFloorY) : combined;
+
         internal static float FinalVoxel(float baseSDF, float combined, float worldY, float floorY, float profFlFade,
             float riverSuppress, float riverDomeTop, float locFacV)
         {
@@ -3294,15 +3302,15 @@ namespace ProceduralTerrain
         // step is coarse because the mountain surface is low-frequency; the interp error is sub-metre.
         const float SurfGridStep = 8f;
         const int   SurfCacheCap = 262144;   // ~512², a few MB; FIFO-bounded so it can't grow unbounded over a bake
-        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), float> _composedSurfCache = new();
-        static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int)> _composedSurfOrder = new();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int, int), float> _composedSurfCache = new();
+        static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int, int)> _composedSurfOrder = new();
         internal static void ClearComposedSurfCache() { _composedSurfCache.Clear(); while (_composedSurfOrder.TryDequeue(out _)) { } }
 
-        static float SurfNode(int gx, int gz, WorldGenerator wg)
+        static float SurfNode(int gx, int gz, WorldGenerator wg, int upTo)
         {
-            var key = (gx, gz);
+            var key = (gx, gz, upTo);
             if (_composedSurfCache.TryGetValue(key, out var v)) return v;
-            v = ComposedSurfaceHeight(gx * SurfGridStep, gz * SurfGridStep, wg);
+            v = ComposedSurfaceHeight(gx * SurfGridStep, gz * SurfGridStep, wg, upTo);
             if (_composedSurfCache.TryAdd(key, v))
             {
                 _composedSurfOrder.Enqueue(key);
@@ -3313,14 +3321,15 @@ namespace ProceduralTerrain
         }
 
         // Bilinear sample of the cached composed surface — the cheap replacement for a per-query ComposedSurfaceHeight.
-        internal static float ComposedSurfaceSample(float wx, float wz, WorldGenerator? wg)
+        internal static float ComposedSurfaceSample(float wx, float wz, WorldGenerator? wg, int upTo = int.MaxValue)
         {
             if (wg == null) return 0f;
             float fx = wx / SurfGridStep, fz = wz / SurfGridStep;
             int gx = Mathf.FloorToInt(fx), gz = Mathf.FloorToInt(fz);
             float tx = fx - gx, tz = fz - gz;
-            float h00 = SurfNode(gx, gz, wg),     h10 = SurfNode(gx + 1, gz, wg);
-            float h01 = SurfNode(gx, gz + 1, wg), h11 = SurfNode(gx + 1, gz + 1, wg);
+            if (upTo > _pipeline.Length) upTo = _pipeline.Length;   // one cache key for "the whole pipeline"
+            float h00 = SurfNode(gx, gz, wg, upTo),     h10 = SurfNode(gx + 1, gz, wg, upTo);
+            float h01 = SurfNode(gx, gz + 1, wg, upTo), h11 = SurfNode(gx + 1, gz + 1, wg, upTo);
             float a = h00 + (h10 - h00) * tx, b = h01 + (h11 - h01) * tx;
             return a + (b - a) * tz;
         }
@@ -3335,16 +3344,21 @@ namespace ProceduralTerrain
         // fade, river protection) for the one column at (wx,wz), at the bake's XZ resolution, read as its topmost
         // crossing. Same calls as FillPhase1 — stored zone blend weights → BlendCell → BakeColumnSdfBlend/BakeColumn
         // → ComposeCellColumn → FinalVoxel — run on this thread's composed buffers (swapped in, then restored), so it
-        // is safe to call from inside a carve. Locations ride on it; cave seeds/atriums/depth bands anchor to it.
-        // Excludes the cave modes (tunnels/strata/blobs/...), groundwork and location protection by design.
+        // is safe to call from inside a carve. upTo = a pipeline position: the surface as the mode there sees it (its
+        // incoming field; the carve's _composeInH is the same value in-zone). Default = the whole pipeline — what
+        // locations ride on. Cave seeds/atriums pass their own mode's position. Not included: zone-field brushes
+        // (SurfaceBlobs read neighbouring cells), groundwork and location protection.
         struct BlendCtx
         {
             public CaveProfile[]? profs; public float[]? totW, sdfW, presentW; public int[]? sdfInt, sdfN;
             public CarveBuffers cb;
+            public float[]? inH, modeFloor; public bool inValid;
             public static BlendCtx Capture() => new BlendCtx { profs = _blendedProfs, totW = _biomeTotW, sdfW = _sdfBiomeW,
-                presentW = _sdfPresentW, sdfInt = _sdfBiomeInt, sdfN = _sdfBiomeN, cb = _cb };
+                presentW = _sdfPresentW, sdfInt = _sdfBiomeInt, sdfN = _sdfBiomeN, cb = _cb,
+                inH = _composeInH, modeFloor = _composeModeFloorY, inValid = _composeInHValid };
             public void Install() { _blendedProfs = profs; _biomeTotW = totW; _sdfBiomeW = sdfW; _sdfPresentW = presentW;
-                _sdfBiomeInt = sdfInt; _sdfBiomeN = sdfN; _cb = cb; }
+                _sdfBiomeInt = sdfInt; _sdfBiomeN = sdfN; _cb = cb;
+                _composeInH = inH; _composeModeFloorY = modeFloor; _composeInHValid = inValid; }
         }
         [ThreadStatic] static BlendCtx _composedCtx;
         [ThreadStatic] static float[]? _composedRun, _composedBuf;
@@ -3415,7 +3429,7 @@ namespace ProceduralTerrain
             finally { _composedCtx = BlendCtx.Capture(); saved.Install(); _coarseOverrideXZ = savedOverride; }
         }
 
-        internal static float ComposedSurfaceHeight(float wx, float wz, WorldGenerator? wg)
+        internal static float ComposedSurfaceHeight(float wx, float wz, WorldGenerator? wg, int upTo = int.MaxValue)
         {
             if (wg == null) return 0f;
             float h0 = GroundHeight(wx, wz, wg);
@@ -3440,6 +3454,9 @@ namespace ProceduralTerrain
                 var buf = _composedBuf; if (buf == null || buf.Length < bh) _composedBuf = buf = new float[bh];
                 float hCell = GroundHeight(cellX, cellZ, wg);
                 InitRunColumn(run, 0, bh, extLoS, s, hCell);
+                if (_composeInH == null) _composeInH = new float[1];
+                if (_composeModeFloorY == null) _composeModeFloorY = new float[1];
+                _composeModeFloorY[0] = NoModeFloor; _composeInHValid = true;
 
                 var pipe = _pipeline; int pLen = pipe.Length;
                 if (_cb.bkModeAux == null || _cb.bkModeAux.Length < pLen) _cb.bkModeAux = new float[pLen][][];
@@ -3450,9 +3467,11 @@ namespace ProceduralTerrain
                 bool any = false;
                 foreach (var mode in pipe)
                 {
-                    if (!(mode is IsotropicFormation)) continue;
+                    if (mode is SurfaceBlobs) continue;   // zone-field brush (reads neighbouring cells): not evaluable per column
                     int mi = mode.PipelineIndex;
+                    if (mi >= upTo) break;                // the surface as the mode at upTo sees it (its incoming field)
                     if (mi < 0 || _cb.bkModeParams![mi][0][0] <= 0f) continue;   // amplitude gate, as the compose
+                    _composeInH![0] = SurfaceElevation(run, 0, bh, extLoS, s);   // this mode's incoming surface, as the carve gives it
                     if (_cb.bkModeAux[mi] == null || _cb.bkModeAux[mi].Length == 0) _cb.bkModeAux[mi] = new float[1][];
                     if (_cb.bkModeAux[mi][0] == null || _cb.bkModeAux[mi][0].Length < bh) _cb.bkModeAux[mi][0] = new float[bh];
                     if (_cb.bkModeBaseline[mi] == null) _cb.bkModeBaseline[mi] = new float[1];
@@ -3470,7 +3489,7 @@ namespace ProceduralTerrain
                 for (int cy = 0; cy < bh; cy++)
                 {
                     float worldY = extLoS + cy * s, baseSDF = worldY - effH;
-                    float combined = run[cy] + SurfaceCorr(hCell, effH);
+                    float combined = ModeFloorClamp(run[cy] + SurfaceCorr(hCell, effH), worldY, _composeModeFloorY[0]);
                     buf[cy] = FinalVoxel(baseSDF, combined, worldY, floorY, prof.floorFade, rs, rdt, 1f);
                 }
                 return SurfaceElevation(buf, 0, bh, extLoS, s);
@@ -3811,8 +3830,7 @@ namespace ProceduralTerrain
                         // PER-MODE floor, applied PER COLUMN: bilinear the per-cell floor Y and intersect the carve with
                         // the half-space above it. Smooth (no coarse-cell terraces) because the floor height is BL'd per
                         // column, matching how the surface is evaluated. Inactive cells carry NoModeFloor → no clamp.
-                        float mfY = BL(_composeModeFloorY!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz);
-                        if (mfY > -1e8f) combined = Math.Min(combined, worldY - mfY);
+                        combined = ModeFloorClamp(combined, worldY, BL(_composeModeFloorY!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz));
                         dFloor = combined;
                     }
                     else

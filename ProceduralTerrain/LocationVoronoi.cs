@@ -488,7 +488,7 @@ namespace ProceduralTerrain
         static readonly object _netLock = new object();
         // Keyed, not single-slot: canals and sewers ask for different networks; one slot made them evict each other.
         // Keys carry graphId, so a rebuilt graph naturally misses; old entries are dropped when the graph changes.
-        static readonly Dictionary<(int graphId, float cov, float merge, float clr, float over, float water, float goal, int biomeMask), CorridorNetwork> _nets = new();
+        static readonly Dictionary<(int graphId, float cov, float merge, float clr, float over, float water, float goal, int biomeMask, int surfUpTo), CorridorNetwork> _nets = new();
 
         // Build (or reuse) the corridor network. coverage subsamples coast mouths (density). minClearance drops atria
         // in location footprints. waterY = canal floor. inlandGoal = how far each canal aims inland.
@@ -498,12 +498,12 @@ namespace ProceduralTerrain
         static readonly object _netBuildLock = new object();
         [ThreadStatic] static double _nbRouteMs, _nbJuncMs;
         [ThreadStatic] static string? _nbCounts;
-        public static CorridorNetwork? GetNetwork(float steiner, float clearance, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask)
+        public static CorridorNetwork? GetNetwork(float steiner, float clearance, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask, int surfUpTo = int.MaxValue)
         {
             var g = Get(steiner, clearance);
             var wg = WorldGenerator.instance;
             if (g == null || wg == null) return null;
-            var k = (_graphId, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            var k = (_graphId, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask, surfUpTo);
             lock (_netLock) { if (_nets.TryGetValue(k, out var hit)) return hit; }
             // Single-flight (as Get): the build takes tens of seconds on first contact, and every canal/sewer zone on
             // every worker thread asks at once — without this they ALL build it in parallel (measured: 2 × 76s).
@@ -512,7 +512,7 @@ namespace ProceduralTerrain
             lock (_netLock) { if (_nets.TryGetValue(k, out var hit)) return hit; }
             long _t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             uint gh = GraphHash(g);
-            int nk = NetKey(0u, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            int nk = NetKey(0u, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask, surfUpTo);
             CorridorNetwork? net = null;
             var blob = Plugin.TryReadNetBlob(nk);
             if (blob != null) net = DeserializeNetwork(blob, gh);
@@ -525,7 +525,7 @@ namespace ProceduralTerrain
             else if (NoBuild) return null;
             else
             {
-            net = BuildNetwork(g, wg, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask);
+            net = BuildNetwork(g, wg, coverage, mergeRadius, minClearance, minOverburden, waterY, inlandGoal, biomeMask, surfUpTo);
             _ms = (System.Diagnostics.Stopwatch.GetTimestamp() - _t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             int _nb = System.Threading.Interlocked.Increment(ref _netBuilds);
             if (_nb <= 50 || _nb % 100 == 0)
@@ -535,7 +535,7 @@ namespace ProceduralTerrain
             Plugin.NoteCorridorKey(nk);
             lock (_netLock)
             {
-                foreach (var old in new List<(int, float, float, float, float, float, float, int)>(_nets.Keys))
+                foreach (var old in new List<(int, float, float, float, float, float, float, int, int)>(_nets.Keys))
                     if (old.Item1 != k.Item1) _nets.Remove(old);   // stale graph
                 _nets[k] = net;
             }
@@ -560,11 +560,11 @@ namespace ProceduralTerrain
             lock (_netLock) { _ghFor = _graphId; _ghVal = h; }
             return h;
         }
-        static int NetKey(uint gh, float cov, float merge, float clr, float over, float water, float goal, int mask)
+        static int NetKey(uint gh, float cov, float merge, float clr, float over, float water, float goal, int mask, int surfUpTo)
         {
             uint h = Fnv(2166136261u, gh);
             foreach (var f in new[] { cov, merge, clr, over, water, goal }) h = Fnv(h, Fb(f));
-            h = Fnv(h, (uint)mask); h = Fnv(h, 1u /* format */);
+            h = Fnv(h, (uint)mask); h = Fnv(h, (uint)surfUpTo); h = Fnv(h, 2u /* format: overburden reads the surface at the mode's stage */);
             return (int)h;
         }
         static byte[] SerializeNetwork(CorridorNetwork n, uint gh)
@@ -606,7 +606,7 @@ namespace ProceduralTerrain
             catch (Exception e) { Plugin.Log.LogWarning($"[PT-corridornet] bake copy unreadable: {e.Message}"); return null; }
         }
 
-        static CorridorNetwork BuildNetwork(CorridorGraph g, WorldGenerator wg, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask)
+        static CorridorNetwork BuildNetwork(CorridorGraph g, WorldGenerator wg, float coverage, float mergeRadius, float minClearance, float minOverburden, float waterY, float inlandGoal, int biomeMask, int surfUpTo = int.MaxValue)
         {
             int nv = g.Verts.Length;
             var isOcean = new bool[nv];
@@ -660,7 +660,7 @@ namespace ProceduralTerrain
                 // COMPOSED PT surface (GroundHeight) — the exact function the carve's atriummindepth gate uses — so
                 // this atrium list == what's actually carved (vanilla GetHeight diverges on raised plains → the tool
                 // would send you to junctions the carve skipped).
-                if (Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg) < waterY + minOverburden) { cRejShallow++; continue; }
+                if (Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg, surfUpTo) < waterY + minOverburden) { cRejShallow++; continue; }
                 if (g.VertClearance[v] < minClearance) { cRejClear++; continue; }
                 if (wg.GetBiomeArea(new Vector3(g.Verts[v].x, 0f, g.Verts[v].y)) == Heightmap.BiomeArea.Edge) { cRejEdge++; continue; }
                 cand.Add(v);

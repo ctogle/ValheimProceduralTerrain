@@ -71,6 +71,8 @@ namespace ProceduralTerrain
         // replaces the coarse-interpolated baseline with a full-res one (kills coarse faceting/cliffs)
         // by adding BL(addh_coarse) - SampleBaselineFull() per column. Cost: +1 GetHeight per column.
         public virtual bool SurfaceAnchored => false;
+        // Reads its incoming surface (_composeInH) as a depth reference, without being surface-anchored.
+        public virtual bool ReadsIncomingSurface => false;
         // True for modes that read the running field as a true DISTANCE field (SDF→SDF ops), so the per-mode
         // eikonal redistance only runs when a zone actually has such a mode active. Only surface_blobs needs it.
         public virtual bool NeedsEikonal => false;
@@ -495,6 +497,7 @@ namespace ProceduralTerrain
     // ComputeVoxel applies the further ×scale identically for every mode, preserving exact parity.
     internal sealed class IsotropicTunnel : NativeModeDef
     {
+        public override bool ReadsIncomingSurface => true;   // depth band tracks the incoming surface
         static readonly (string, float)[] _spec = {
             ("amplitude", 0.6f), ("frequency", 0.018f), ("warpamp", 6f), ("warpfrequency", 0.012f),
             ("vscale", 1.5f), ("widthvary", 0.5f), ("widthfrequency", 0.008f),
@@ -538,7 +541,7 @@ namespace ProceduralTerrain
             float bandHi = float.MaxValue, bandLo = float.MinValue;
             if (depthHi > 0f && wg != null)
             {
-                surfH = Plugin.ComposedSurfaceSample(wx, wz, wg); haveSurf = true;
+                surfH = Plugin.IncomingSurfaceY(in args, PipelineIndex); haveSurf = true;
                 bandHi = surfH - depthLo;   // top of band (closer to surface)
                 bandLo = surfH - depthHi;   // bottom of band (deeper)
             }
@@ -603,6 +606,7 @@ namespace ProceduralTerrain
     // to the old isotropic_tunnel strata branch — same noise-pool slots (8..14), same formulas, same *4*s out.
     internal sealed class IsotropicStrata : NativeModeDef
     {
+        public override bool ReadsIncomingSurface => true;   // depth band tracks the incoming surface
         static readonly (string, float)[] _spec = {
             ("amplitude",    1f),                    // index 0 = fade-to-off amplitude (blend contract): scales gallery OPENNESS; →0 = solid/off.
                                                      //           Diluted by absent biomes at seams so strata fades out cleanly instead of blending its period.
@@ -659,7 +663,7 @@ namespace ProceduralTerrain
             float bandHi = float.MaxValue, bandLo = float.MinValue;
             if (depthHi > 0f && wg != null)
             {
-                surfH = Plugin.ComposedSurfaceSample(wx, wz, wg); haveSurf = true;
+                surfH = Plugin.IncomingSurfaceY(in args, PipelineIndex); haveSurf = true;
                 bandHi = surfH - depthLo;
                 bandLo = surfH - depthHi;
             }
@@ -825,6 +829,17 @@ namespace ProceduralTerrain
         // Biome mask (OR of Heightmap.Biome flags) of biomes whose profile runs a mode that carves atriums
         // (surface_blobs atriumradius, param idx 56, > 0). Mirrors the carve's biomeMask so the nav/viz commands
         // surface only atriums the carve ACTUALLY emits — not Voronoi junctions in biomes with no sewer (e.g. BF).
+        // Pipeline index of the (first) atrium-carving mode: the stage its overburden gate reads the surface at.
+        internal static int AtriumModeIndex()
+        {
+            foreach (var kv in _biomeParams)
+            {
+                var bp = kv.Value; if (bp == null) continue;
+                for (int mi = 0; mi < bp.Length; mi++)
+                    if (bp[mi] != null && bp[mi].Length > 56 && bp[mi][56] > 0f) return mi;
+            }
+            return int.MaxValue;
+        }
         internal static int AtriumBiomeMask()
         {
             int mask = 0;
@@ -1137,6 +1152,13 @@ namespace ProceduralTerrain
         [ThreadStatic] internal static float[]? _composeInGX;   // downslope dir x (from the composed surface)
         [ThreadStatic] internal static float[]? _composeInGZ;   // downslope dir z
         [ThreadStatic] internal static float[]? _composeInGMag; // slope magnitude
+        [ThreadStatic] internal static bool     _composeInHValid; // _composeInH holds the baking mode's incoming surface (sequential compose / composed)
+        // A mode's incoming surface at this cell: the running field's zero-crossing when the compose has it, else the
+        // same surface from the global composed function up to this mode (the legacy non-sequential compose).
+        internal static float IncomingSurfaceY(in BakeCellArgs args, int pipelineIndex)
+            => _composeInHValid && _composeInH != null && (uint)args.cellIdx < (uint)_composeInH.Length
+               ? _composeInH[args.cellIdx]
+               : ComposedSurfaceSample(args.worldX, args.worldZ, args.wg ?? WorldGenerator.instance, pipelineIndex);
         [ThreadStatic] internal static bool     _composeIncoming; // true while a surface-anchored mode bakes in sequential compose
         [ThreadStatic] static float[]?          _composeHCell;    // per-cell groundworked base height (cached across the per-mode passes)
         // Per-cell governing PER-MODE floor Y (max across modes that set a per-mode floordepth), recorded during the
@@ -1969,7 +1991,7 @@ namespace ProceduralTerrain
 
                     // CORRIDOR NETWORK: the actual canals (coast mouths routed inland + unioned) and their junction
                     // atriums — the same object the carve consumes. Canals drawn BLACK, atriums as cyan rings.
-                    var net = LocationVoronoi.GetNetwork(steiner, clearance, 0.6f, atriumMerge, 28f + Math.Max(clearance, 20f), 18f, 30f, 600f, AtriumBiomeMask());   // only atrium-carving biomes
+                    var net = LocationVoronoi.GetNetwork(steiner, clearance, 0.6f, atriumMerge, 28f + Math.Max(clearance, 20f), 18f, 30f, 600f, AtriumBiomeMask(), AtriumModeIndex());   // only atrium-carving biomes
                     int atriumsShown = 0, canalsShown = 0;
                     var atriumCol = new Color(0.0f, 0.75f, 0.85f);
                     void Ring(int x, int y, float rad, Color c) { int ri = Mathf.CeilToInt(rad); float r0 = (rad - 1.3f) * (rad - 1.3f), r1 = rad * rad; for (int b = -ri; b <= ri; b++) for (int a = -ri; a <= ri; a++) { int d = a * a + b * b; if (d < r0 || d > r1) continue; int xx = x + a, yy = y + b; if (xx >= 0 && yy >= 0 && xx < res && yy < res) px[yy * res + xx] = c; } }
@@ -2016,7 +2038,7 @@ namespace ProceduralTerrain
                     float range = 4000f; if (args.Length >= 2 && float.TryParse(args[1], out float r)) range = r;
                     float merge = 300f;  if (args.Length >= 3 && float.TryParse(args[2], out float mg)) merge = mg;
                     float minClr = 28f + Math.Max(_corridorClearance, 20f);   // matches the sewer carve's dome clearance
-                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, merge, minClr, 18f, 30f, 600f, AtriumBiomeMask());   // only atrium-carving biomes
+                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, merge, minClr, 18f, 30f, 600f, AtriumBiomeMask(), AtriumModeIndex());   // only atrium-carving biomes
                     if (net == null) { Log.LogWarning("[PT] atriums: locations not ready (explore/generate first)."); return; }
                     var sites = new List<LocationVoronoi.Atrium>(net.Atriums);
                     var pp2 = new Vector2(player.transform.position.x, player.transform.position.z);
@@ -2071,7 +2093,7 @@ namespace ProceduralTerrain
                     // generates the dome on arrival. (The carved-so-far list only held zones you'd already visited.)
                     // biomeMask = atrium-carving biomes only (plains, mistlands, …), so we never land on a BF Voronoi
                     // junction where no sewer mode actually carved a dome. (Was 0 = all biomes; before that, hardcoded Plains.)
-                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, 300f, 28f + Math.Max(_corridorClearance, 20f), 18f, 30f, 600f, AtriumBiomeMask());
+                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, 300f, 28f + Math.Max(_corridorClearance, 20f), 18f, 30f, 600f, AtriumBiomeMask(), AtriumModeIndex());
                     if (net == null || net.Atriums.Count == 0) { Log.LogWarning("[PT] gotoatrium: no atriums (locations not ready, or network empty)."); return; }
                     var pp = player.transform.position; var pp2 = new Vector2(pp.x, pp.z);
                     var sorted = new List<LocationVoronoi.Atrium>(net.Atriums);
