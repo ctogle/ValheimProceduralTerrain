@@ -1189,6 +1189,16 @@ namespace ProceduralTerrain
         // wg.GetHeight is a pure function of (worldX, worldZ) for a given world seed.
         // Cache it keyed by integer coarse voxel coords — cleared on world load only.
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<long, float> _heightCache = new();
+        // Bounded: one entry per coarse column the carves touch, so the whole-world bake grew it without limit (measured:
+        // ~513 MB). It is a pure function, so on reaching the cap it is simply emptied and refills from what's in use.
+        const int HeightCacheCap = 2_000_000;   // entries (~50 B each → ~100 MB)
+        static int _heightCacheN;
+        internal static void NoteHeightCacheAdd()
+        {
+            if (System.Threading.Interlocked.Increment(ref _heightCacheN) <= HeightCacheCap) return;
+            System.Threading.Interlocked.Exchange(ref _heightCacheN, 0);
+            _heightCache.Clear();
+        }
 
         // Per-zone SDF cache (SPARSE): stores only the deviating band per column. Voxheim's field is
         // sparse over a SolidFloorRule (solid below floor.Y, air above); voxels matching that default are
@@ -1202,7 +1212,11 @@ namespace ProceduralTerrain
             public int[]   colLen   = System.Array.Empty<int>();   // run length (voxels)
             public int[]   colOff   = System.Array.Empty<int>();   // offset into band[]
             public sbyte[] band     = System.Array.Empty<sbyte>(); // packed run densities
+            public bool    fullRes;                                // from the bake or a full-res carve (vs the coarse live carve)
         }
+        // What each LOADED zone is actually showing (set when Voxheim is served the zone, cleared when its VoxelZone dies):
+        // true = full-res, false = coarse live carve. Differs from IsZoneBaked when a zone was live-carved and baked later.
+        internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), bool> _shownFullRes = new();
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<string, ZoneField> _sdfCache = new();
 
         // DEBUG: decode the real stored column at a world point → all zero-crossing world-Y values (top surface, relief
@@ -1236,7 +1250,7 @@ namespace ProceduralTerrain
         // (cheap gunzip from the bake, or a live carve where unbaked — already the miss path). Access is spatially
         // local (player neighbour ring) so the working set stays far under the cap. See [[pt-investigation-findings-0-0-2]].
         static readonly System.Collections.Concurrent.ConcurrentQueue<string> _sdfOrder = new();
-        const int SdfCacheCap = 1024;
+        const int SdfCacheCap = 512;   // ~0.5 MB per full-res zone → ~250 MB worst case; the loaded ring is far smaller
         internal static void PutSdf(string key, ZoneField f)
         {
             _sdfCache[key] = f;
@@ -2093,17 +2107,21 @@ namespace ProceduralTerrain
                     // generates the dome on arrival. (The carved-so-far list only held zones you'd already visited.)
                     // biomeMask = atrium-carving biomes only (plains, mistlands, …), so we never land on a BF Voronoi
                     // junction where no sewer mode actually carved a dome. (Was 0 = all biomes; before that, hardcoded Plains.)
-                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, 300f, 28f + Math.Max(_corridorClearance, 20f), 18f, 30f, 600f, AtriumBiomeMask(), AtriumModeIndex());
-                    if (net == null || net.Atriums.Count == 0) { Log.LogWarning("[PT] gotoatrium: no atriums (locations not ready, or network empty)."); return; }
+                    // The network can be minutes of work on a new world: work it out off the main thread while the
+                    // player waits on the teleport loading screen (a main-thread build froze 44s and got us disconnected).
                     var pp = player.transform.position; var pp2 = new Vector2(pp.x, pp.z);
-                    var sorted = new List<LocationVoronoi.Atrium>(net.Atriums);
-                    sorted.Sort((a, b) => (a.Pos - pp2).sqrMagnitude.CompareTo((b.Pos - pp2).sqrMagnitude));
-                    var pick = sorted[Math.Min(n - 1, sorted.Count - 1)].Pos;
-                    float sh = ComposedSurfaceSample(pick.x, pick.y, wg);   // composed surface so we land ON the raised plains, not ~26m under it
-                    var dest = new Vector3(pick.x, sh + 3f, pick.y);
-                    player.TeleportTo(dest, player.transform.rotation, true);
-                    var msg = $"[PT] teleporting to atrium #{n}/{net.Atriums.Count} at ({pick.x:F0}, {pick.y:F0}) surfH={sh:F0}, dist={Vector2.Distance(pick, pp2):F0}m. Look for the breach pit / dig down.";
-                    Log.LogInfo(msg); Console.instance?.Print(msg);
+                    float steiner = _corridorSteiner, clearance = _corridorClearance; int mask = AtriumBiomeMask(), stage = AtriumModeIndex();
+                    TeleportHold.Begin(player, () =>
+                    {
+                        var net = LocationVoronoi.GetNetwork(steiner, clearance, 0.6f, 300f, 28f + Math.Max(clearance, 20f), 18f, 30f, 600f, mask, stage);
+                        if (net == null || net.Atriums.Count == 0) { Log.LogWarning("[PT] gotoatrium: no atriums (locations not ready, or network empty)."); return null; }
+                        var sorted = new List<LocationVoronoi.Atrium>(net.Atriums);
+                        sorted.Sort((a, b) => (a.Pos - pp2).sqrMagnitude.CompareTo((b.Pos - pp2).sqrMagnitude));
+                        var pick = sorted[Math.Min(n - 1, sorted.Count - 1)].Pos;
+                        float sh = ComposedSurfaceSample(pick.x, pick.y, wg);   // composed surface so we land ON the raised plains, not ~26m under it
+                        var msg = $"[PT] teleporting to atrium #{n}/{net.Atriums.Count} at ({pick.x:F0}, {pick.y:F0}) surfH={sh:F0}, dist={Vector2.Distance(pick, pp2):F0}m. Look for the breach pit / dig down.";
+                        return (new Vector3(pick.x, sh + 3f, pick.y), msg);
+                    }, "atrium network");
                 }
                 catch (Exception e) { Log.LogError($"[PT] gotoatrium: {e}"); }
             });
@@ -2459,6 +2477,8 @@ namespace ProceduralTerrain
                 args.Context?.AddString($"[PT] grass spread = {(ClutterProf.Spread ? "on" : "off")}");
                 Log.LogInfo($"[PT-clutter] spread = {ClutterProf.Spread}");
             });
+            new Terminal.ConsoleCommand("pt_memshared", "pt_memshared — size PT\u0027s shared caches (static fields) on a background thread; result in the log as [PT-memshared]", args => SharedMeter.Start("command"));
+            new Terminal.ConsoleCommand("pt_padprobe", "pt_padprobe [radius=40] — nearest location saved vs current y, each flatten modifier\u0027s target vs our pad vs the shown surface, nearby objects\u0027 y vs surface; results in the log", args => PadProbe.Run(args.Args));
             new Terminal.ConsoleCommand("pt_surfcmp", "pt_surfcmp [radius=300] [step=8] — composed surface vs bake top surface (per biome) + nearby locations' Y vs each surface; results in the log", args => SurfaceCompare.Run(args));
             new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; results in the log", args =>
             {
@@ -3099,6 +3119,8 @@ namespace ProceduralTerrain
                 _hotReloadPending = false;
                 RecarveAll();
             }
+            GcWatch.Tick();
+            SharedMeter.Tick();
 
 
             // Demand-driven carve: the SpawnZone gate (SpawnZonePrefetchGate) requests carves as ZoneSystem

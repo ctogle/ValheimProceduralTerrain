@@ -342,6 +342,7 @@ namespace ProceduralTerrain
                         Interlocked.Increment(ref _carved);
                     }
                     lock (_lock) { _persisted.Add(z); _inFlight.Remove(z); }   // mark done even if unmodified → don't re-enqueue
+                    ScratchMeter.MaybeLog($"after carve ({z.Item1},{z.Item2})");   // per-worker resident scratch (first 3 carves)
                 }
                 catch (Exception e) { Plugin.Log.LogWarning($"[PT-rolling] carve ({z.ox},{z.oz}) failed: {e}"); }
                 finally { _active.TryRemove(tid, out _); lock (_lock) _inFlight.Remove(z); }   // failed → may be retried

@@ -519,7 +519,7 @@ namespace ProceduralTerrain
                 }
                 long _tpHyd = System.Diagnostics.Stopwatch.GetTimestamp();
                 var band1 = new sbyte[tot]; Array.Copy(scratch1, 0, band1, 0, tot);
-                PutSdf($"{ox},{oz}", new ZoneField { extLo = extLo, bh = bh, width = owned, colStart = cStart, colLen = cLen, colOff = cOff, band = band1 });
+                PutSdf($"{ox},{oz}", new ZoneField { extLo = extLo, bh = bh, width = owned, colStart = cStart, colLen = cLen, colOff = cOff, band = band1, fullRes = true });
                 PutSurfH((ox, oz), (bw, extLo, s, surfH1));
                 long _tpEnd1 = System.Diagnostics.Stopwatch.GetTimestamp();
                 // contiguous: read(TryGetBakeZone: disk + decompress) + hydrate(column loop) + finalize(band copy + cache put) = total
@@ -677,7 +677,7 @@ namespace ProceduralTerrain
 
             var band = new sbyte[total]; Array.Copy(scratch, 0, band, 0, total);
             string zoneKey = $"{ox},{oz}";
-            PutSdf(zoneKey, new ZoneField { extLo = extLo, bh = bh, width = width, colStart = colStart, colLen = colLen, colOff = colOff, band = band });
+            PutSdf(zoneKey, new ZoneField { extLo = extLo, bh = bh, width = width, colStart = colStart, colLen = colLen, colOff = colOff, band = band, fullRes = true });
             PutSurfH((ox, oz), (bw, extLo, s, surfH));
             long _tpEnd = System.Diagnostics.Stopwatch.GetTimestamp();
             double _yi = yInterpTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -1714,6 +1714,31 @@ public class BakeProgressUI : MonoBehaviour
         }
     }
 
+    // Distance (m) from (x,z) to the nearest zone centre not in the bake; NaN if none within UnbakedSearchRings zones.
+    // Ring search outward; stops once a ring can't beat the best found. Run ~1/s from the HUD.
+    const int UnbakedSearchRings = 16;
+    static float _unbakedAt = -10f, _unbakedM = float.NaN;
+    static float NearestUnbakedMeters(float x, float z)
+    {
+        float s = Plugin.ActiveScale(); float zw = 64f * s;
+        var (cox, coz) = Plugin.ZoneOriginFromWorld(x, z, s);
+        float best = float.MaxValue;
+        for (int r = 0; r <= UnbakedSearchRings; r++)
+        {
+            if ((r - 1) * zw > best) break;
+            for (int dx = -r; dx <= r; dx++)
+                for (int dz = -r; dz <= r; dz++)
+                {
+                    if (System.Math.Max(System.Math.Abs(dx), System.Math.Abs(dz)) != r) continue;
+                    int ox = cox + dx * 64, oz = coz + dz * 64;
+                    if (Plugin.IsZoneBaked(ox, oz)) continue;
+                    float cx = (ox + 32) * s - x, cz = (oz + 32) * s - z;
+                    best = System.Math.Min(best, Mathf.Sqrt(cx * cx + cz * cz));
+                }
+        }
+        return best == float.MaxValue ? float.NaN : best;
+    }
+
     void OnGUI()
     {
         bool rollingHud = RollingBake.ShowHud && RollingBake.IsRunning;
@@ -1810,17 +1835,20 @@ public class BakeProgressUI : MonoBehaviour
             float pct = 100f * totalBaked / WORLD_ZONES;
 
             // Is the zone the player stands in backed by a full-res bake, or only the coarse live carve?
-            bool haveZone = false, zoneBaked = false;
+            // What the zone under the player is SHOWING (recorded when served), not just whether the bake has it.
+            bool haveZone = false, zoneBaked = false, shownKnown = false, shownFull = false;
             var pl = Player.m_localPlayer;
             if (pl != null)
             {
                 var pp = pl.transform.position;
                 var (zox, zoz) = Plugin.ZoneOriginFromWorld(pp.x, pp.z, Plugin.ActiveScale());
                 zoneBaked = Plugin.IsZoneBaked(zox, zoz);
+                shownKnown = Plugin._shownFullRes.TryGetValue((zox, zoz), out shownFull);
                 haveZone = true;
+                if (Time.unscaledTime - _unbakedAt > 1f) { _unbakedAt = Time.unscaledTime; _unbakedM = NearestUnbakedMeters(pp.x, pp.z); }
             }
 
-            float rw = 420f, rh = 124f, pad = 14f;
+            float rw = 470f, rh = 124f, pad = 14f;
             float rx = Screen.width - rw - 12f;          // bottom-right
             float ry = Screen.height - rh - 90f;         // ~an inch up from the bottom
             GUI.Box(new Rect(rx, ry, rw, rh), GUIContent.none, _boxStyle);
@@ -1831,9 +1859,10 @@ public class BakeProgressUI : MonoBehaviour
             if (haveZone)
             {
                 var prev = GUI.color;
-                GUI.color = zoneBaked ? new Color(0.45f, 0.95f, 0.45f) : new Color(0.98f, 0.70f, 0.30f);
-                GUI.Label(new Rect(rx + pad, ry + 72f, rw - pad, 22f),
-                    zoneBaked ? "current zone: FULL-RES (baked)" : "current zone: coarse (live)", _hudStyle);
+                GUI.color = shownKnown && shownFull ? new Color(0.45f, 0.95f, 0.45f) : new Color(0.98f, 0.70f, 0.30f);
+                string shownTxt = !shownKnown ? "not loaded" : shownFull ? "full" : zoneBaked ? "coarse, baked" : "coarse";
+                string unb = float.IsNaN(_unbakedM) ? ">= " + (UnbakedSearchRings * 64) + "m" : $"{_unbakedM:F0}m";
+                GUI.Label(new Rect(rx + pad, ry + 72f, rw - pad, 22f), $"here: {shownTxt} · unbaked: {unb}", _hudStyle);
                 GUI.color = prev;
             }
             GUI.Label(new Rect(rx + pad, ry + 96f, rw - pad, 20f), Plugin.CurrentBakeFileName(), _hudStyle);   // filename, aligned like the other lines

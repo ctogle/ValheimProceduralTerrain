@@ -650,6 +650,8 @@ namespace ProceduralTerrain
             _nbRouteMs = (_tj0 - _tr0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             int cJunc = 0, cRejOcean = 0, cRejClear = 0, cRejEdge = 0, cRejShallow = 0, cRejBiome = 0;
             var cand = new List<int>();
+            Plugin.CsProfReset();
+            long _sh0 = Plugin._surfHits, _sc0 = Plugin._surfComputed, _sr0 = Plugin._surfReused;
             for (int v = 0; v < nv; v++)
             {
                 if (usedDeg[v] < 3) continue;
@@ -660,13 +662,15 @@ namespace ProceduralTerrain
                 // COMPOSED PT surface (GroundHeight) — the exact function the carve's atriummindepth gate uses — so
                 // this atrium list == what's actually carved (vanilla GetHeight diverges on raised plains → the tool
                 // would send you to junctions the carve skipped).
-                if (Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg, surfUpTo) < waterY + minOverburden) { cRejShallow++; continue; }
+                // (cheap tests first: all must pass, so the order changes only which reject counter fires, not the result)
                 if (g.VertClearance[v] < minClearance) { cRejClear++; continue; }
                 if (wg.GetBiomeArea(new Vector3(g.Verts[v].x, 0f, g.Verts[v].y)) == Heightmap.BiomeArea.Edge) { cRejEdge++; continue; }
+                if (Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg, surfUpTo) < waterY + minOverburden) { cRejShallow++; continue; }
                 cand.Add(v);
             }
             _nbJuncMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tj0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-            _nbCounts = $"verts={nv} mouths={cMouthUsed} routed={cRouted} junctions={cJunc}";
+            _nbCounts = $"verts={nv} mouths={cMouthUsed} routed={cRouted} junctions={cJunc} shallowChecked={cJunc - cRejOcean - cRejBiome - cRejClear - cRejEdge}";
+            Plugin.Log.LogInfo($"[PT-netsurf] stage={surfUpTo} junction pass {_nbJuncMs:F0}ms: surfNodes hit={Plugin._surfHits - _sh0} computed={Plugin._surfComputed - _sc0} reused={Plugin._surfReused - _sr0}; composed {Plugin.CsProfReport()}");
             cand.Sort((a, b) => usedDeg[a] != usedDeg[b] ? usedDeg[b].CompareTo(usedDeg[a]) : a.CompareTo(b));
             var atriums = new List<Atrium>();
             float mr2 = mergeRadius > 0f ? mergeRadius * mergeRadius : 0f;

@@ -45,7 +45,7 @@ namespace ProceduralTerrain
         // GENERATION it is NOT here — it stays in biomes.cfg (the rule).
         internal static readonly HashSet<string> _clientKeys = new(StringComparer.OrdinalIgnoreCase)
         {
-            "rollingbake", "rollinghud", "rollingthreads", "rollingradius", "rollingmovestep", "rollingflushzones",
+            "rollingbake", "rollinghud", "gctimeslicems", "loginbakehold", "loginbakeradius", "rollingthreads", "rollingradius", "rollingmovestep", "rollingflushzones",
             "rollingflushseconds", "rollingfill", "rollingfillradius", "bakeautodownload", "prefetch", "prefetchradius", "prefetchthreads",
             "coarsexz", "coarsey", "debugviz", "debugvizocclude", "vegviz", "vegvizradius", "vizmode",
             "hidelodmeshes", "hidemist", "lodunderground", "bakeradius", "compressbake", "bakevanilla", "bakeformat",
@@ -438,6 +438,12 @@ namespace ProceduralTerrain
                             ZonePrefetcher.ThreadCount = Mathf.Clamp(prt, 0, 32);
                         if (k == "rollingbake")
                             RollingBake.Enabled = (v == "1" || v == "true");
+                        if (k == "gctimeslicems" && float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float gts))
+                            GcWatch.SliceMs = Mathf.Clamp(gts, 0f, 20f);
+                        if (k == "loginbakehold")
+                            LoginBakeHold.Enabled = (v == "1" || v == "true");
+                        if (k == "loginbakeradius" && int.TryParse(v, out int lbr))
+                            LoginBakeHold.Radius = Mathf.Clamp(lbr, 0, 4);
                         if (k == "rollinghud")
                             RollingBake.ShowHud = (v == "1" || v == "true");
                         if (k == "rollingthreads" && int.TryParse(v, out int rth))

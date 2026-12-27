@@ -126,74 +126,38 @@ namespace ProceduralTerrain
                 => ToSDFByte((wy - _h[ci * _w + ri]) * _scale, _scale);
         }
 
-        internal static GroundworkOverlay BuildGroundworkOverlay(
-            Voxheim.Core.HeightGrid gw, Voxheim.Core.HeightGrid van, int width, float scale, int extLo, int bh,
-            int ox, int oz, WorldGenerator wg)
+        // Conform pad: every column vanilla's modifiers reach = PadSurfaceY over the real PT surface here.
+        internal static GroundworkOverlay BuildPadOverlay(PadMod[] mods, int width, float scale, int ox, int oz, WorldGenerator wg)
         {
             var ovr = new bool[width * width];
             var h   = new float[width * width];
-            bool conform = Plugin._conformLocations && wg != null;
-
-            // context.Heights (gw) is PT-polluted & INCONSISTENT between zones: it's vanilla+modifier in some, composed+
-            // modifier in others (PT writes its surface into m_heights). Detect the base ONCE PER ZONE (the pollution is
-            // per-zone) by majority vote over columns — per-column detection flips at the vanilla↔composed midpoint and
-            // makes a discontinuity RING at the location edge. One base per zone → no intra-zone flip.
-            bool composedBased = false;
-            static float Real(float x, float z, WorldGenerator w) => Plugin.RealSurfaceY(x, z, w, out _);   // same lookup as SpawnLocationPatch
-            if (conform)
-            {
-                int vanVotes = 0, compVotes = 0;
-                for (int ci = 0; ci < width; ci++)
-                for (int ri = 0; ri < width; ri++)
-                {
-                    float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
-                    float composed = Real(wx, wz, wg), gwv = gw[ci, ri];
-                    if (Math.Abs(gwv - van[ci, ri]) <= Math.Abs(gwv - composed)) vanVotes++; else compVotes++;
-                }
-                composedBased = compVotes > vanVotes;
-            }
-
             for (int ci = 0; ci < width; ci++)
             for (int ri = 0; ri < width; ri++)
             {
                 int idx = ci * width + ri;
-                float gwv = gw[ci, ri], vanilla = van[ci, ri];
-                if (conform)
-                {
-                    // pure location modifier against the zone's base, applied to composed: composed-based → pad=gw (no
-                    // double); vanilla-based → pad=composed+modifier (lifted onto the macro surface).
-                    float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
-                    float composed = Real(wx, wz, wg);
-                    float modifier = gwv - (composedBased ? composed : vanilla);
-                    bool isPad = Math.Abs(modifier) > 0.05f;
-                    ovr[idx] = isPad;
-                    if (!isPad) { h[idx] = gwv; continue; }
-                    // Vanilla flattening BLENDS the base toward the location's Y (gw = lerp(base, target, w)), and the
-                    // location sits on LocationSurfaceY (composed), so target = that at its centre. Recover w and blend the
-                    // REAL surface toward target by the same amount: inside the pad = exactly the location's Y, edges
-                    // fade into PT. (Adding the raw modifier to the real surface counted the lift twice: measured
-                    // +1-2.6 m around the spawn temple.) No nearby location / degenerate target → old additive rule.
-                    float pb = composedBased ? composed : vanilla;
-                    float target = float.NaN, bestD = float.MaxValue;
-                    foreach (var (lp, extR) in Plugin._locationPositions)
-                    {
-                        float dx = lp.x - wx, dz = lp.y - wz, d = dx * dx + dz * dz, reach = extR * 2f + Plugin.LocFadeR;
-                        if (d < bestD && d <= reach * reach) { bestD = d; target = Plugin.LocationSurfaceY(lp.x, lp.y, wg); }   // the height the location was placed at (no bury configured)
-                    }
-                    if (!float.IsNaN(target) && Math.Abs(target - pb) > 0.25f)
-                    {
-                        float w = Mathf.Clamp01((gwv - pb) / (target - pb));
-                        h[idx] = composed + (target - composed) * w;
-                    }
-                    else h[idx] = composed + modifier;
-                }
-                else
-                {
-                    // STATUS QUO (unchanged): pad = the groundworked surface where it differs from the vanilla base.
-                    bool isPad = Math.Abs(gwv - vanilla) > 0.05f;
-                    ovr[idx] = isPad;
-                    h[idx]   = gwv;
-                }
+                float wx = (ox + ci) * scale, wz = (oz + ri) * scale;
+                bool near = false;
+                foreach (var m in mods) { float dx = wx - m.x, dz = wz - m.z, r = m.Reach; if (dx * dx + dz * dz <= r * r) { near = true; break; } }
+                if (!near) continue;
+                float real = RealSurfaceY(wx, wz, wg, out _);
+                h[idx] = PadSurfaceY(wx, wz, real, mods, out bool touched);
+                ovr[idx] = touched;
+            }
+            return new GroundworkOverlay(width, scale, ovr, h);
+        }
+
+        // Status quo (conformLocations off): pad = the groundworked surface where it differs from the vanilla base.
+        internal static GroundworkOverlay BuildGroundworkOverlay(Voxheim.Core.HeightGrid gw, Voxheim.Core.HeightGrid van, int width, float scale)
+        {
+            var ovr = new bool[width * width];
+            var h   = new float[width * width];
+            for (int ci = 0; ci < width; ci++)
+            for (int ri = 0; ri < width; ri++)
+            {
+                int idx = ci * width + ri;
+                float gwv = gw[ci, ri];
+                ovr[idx] = Math.Abs(gwv - van[ci, ri]) > 0.05f;
+                h[idx]   = gwv;
             }
             return new GroundworkOverlay(width, scale, ovr, h);
         }
@@ -251,6 +215,7 @@ namespace ProceduralTerrain
             string key = $"{ox},{oz}";
             Plugin._sdfCache.TryRemove(key, out _);
             lock (Plugin._surfHCache) Plugin._surfHCache.Remove((ox, oz));
+            Plugin._shownFullRes.TryRemove((ox, oz), out _);
         }
     }
 
@@ -322,12 +287,20 @@ namespace ProceduralTerrain
             // Groundwork overlay (distinct LIVE step): the groundworked surface = context.Heights (vanilla's complete
             // mod-applied heightmap); vanGrid = the pre-modifier base. Patched columns (where they differ = the
             // location pads) emit the groundworked surface instead of PT's procedural terrain.
+            // Conform (locations on PT's surface): the pad = vanilla's modifier pass re-run on PT's surface (PadSurfaceY,
+            // shared with SnapToGround), from the exact modifiers vanilla applied to this heightmap. Else status quo.
             Voxheim.Core.HeightGrid gwGrid = null, vanGrid = null;
+            PadMod[] padMods = null;
+            bool conformPad = Plugin._applyGroundwork && Plugin._conformLocations && WorldGenerator.instance != null;
             if (Plugin._applyGroundwork)
             {
                 long _tgw0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                gwGrid = BuildGroundworkedHeights(context, out int nmods, out vanGrid);
-                if (gwGrid == null || nmods == 0) { gwGrid = null; }
+                if (conformPad) Plugin.PadModRegistry.TryGet(context.CenterX, context.CenterZ, out padMods);
+                else
+                {
+                    gwGrid = BuildGroundworkedHeights(context, out int nmods, out vanGrid);
+                    if (gwGrid == null || nmods == 0) { gwGrid = null; }
+                }
                 gwMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tgw0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             }
 
@@ -343,9 +316,8 @@ namespace ProceduralTerrain
             // re-emitted from the groundworked surface, eikonal-redistanced for the pad rim (see ApplyGroundworkOverlay).
             int floorY = context.Floor.Y;
             float scale = context.Heights.Scale;
-            Plugin.GroundworkOverlay gw = gwGrid != null
-                ? Plugin.BuildGroundworkOverlay(gwGrid, vanGrid, width, scale, c.extLo, c.bh, ox, oz, WorldGenerator.instance)
-                : null;
+            Plugin.GroundworkOverlay gw = padMods != null ? Plugin.BuildPadOverlay(padMods, width, scale, ox, oz, WorldGenerator.instance)
+                                        : gwGrid != null ? Plugin.BuildGroundworkOverlay(gwGrid, vanGrid, width, scale) : null;
             int ovCols = 0;
             long _tSet0 = System.Diagnostics.Stopwatch.GetTimestamp();
             int setCount = 0;
@@ -416,6 +388,7 @@ namespace ProceduralTerrain
             // Enqueue carries the zone center (not the context, which may be worker-owned) and is thread-safe either
             // way. _surfHCache is already populated by Carve above, so the deferred write samples the same surface.
             Plugin.EnqueueHeightmapWrite(context.CenterX, context.CenterY, context.CenterZ);
+            if (Plugin._sdfCache.TryGetValue(zoneKey, out var shown)) Plugin._shownFullRes[(ox, oz)] = shown.fullRes;   // F8 panel: what this zone shows
 
             // [0.0.3 diag] per-ZONE serve cost (not frame-aggregated → immune to the PtPerf/HitchMonitor frame-order
             // skew). This runs inside Voxheim's main-thread Activate phase, so a fat line here IS the `activate` hitch.
@@ -561,6 +534,7 @@ namespace ProceduralTerrain
             {
                 var p = __instance.transform.position;
                 _map.TryRemove(Key(p.x, p.z), out _);
+                Plugin.PadModRegistry.Forget(p);
             }
         }
     }

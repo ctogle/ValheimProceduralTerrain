@@ -244,6 +244,7 @@ namespace ProceduralTerrain
             BakeSdfSetup(ox, oz, overlap, s, extLo, bh, bw, cw4, wg, nearbyLocs, heightGrid);
             _phSetup = System.Diagnostics.Stopwatch.GetTimestamp();
             { double ms = 0; if (_setupMarks != null) foreach (var (_, m) in _setupMarks) ms += m; _setupMarkSum = ms; _setupNetMs = _netMs; }
+            _setupMemStr = SetupMemTop(12);
             _setupTopStr = SetupTop(20);   // snapshot now: EnsureFixpoint runs BakeSdfSetup for neighbours later on this thread
 
             ModeActivity(knownVanilla, out anyPipelineActive, out any3dActive);
@@ -570,9 +571,13 @@ namespace ProceduralTerrain
 
             var band = new sbyte[total];
             Array.Copy(scratch, 0, band, 0, total);
+            // A rolling-bake carve is captured for the bake file (and served from there); it is not a zone being shown,
+            // so it stays out of the shown-zone cache — else the whole-world fill pushes the player's zones out of it.
+            if (!_rollCapturing)
             PutSdf(zoneKey, new Plugin.ZoneField {
                 extLo = extLo, bh = bh, width = width,
-                colStart = colStart, colLen = colLen, colOff = colOff, band = band
+                colStart = colStart, colLen = colLen, colOff = colOff, band = band,
+                fullRes = CellVox == 1 && CellVoxY == 1
             });
             }
             _phSparse = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -580,7 +585,7 @@ namespace ProceduralTerrain
             double _ptot = _pms(_ph0, _phSparse);
             _lastCarveSrc = $"live[total={_ptot:F1} see PT-phases]";
             if (_ptot > 5.0)
-                (_ptot > 2000.0 || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] setupMarks={_setupMarkSum:F1} setupUnmarked={_pms(_ph0,_phSetup) - _setupMarkSum:F1} corridorNetInSetup={_setupNetMs:F1} corridorNetTotal={_netMs:F1} {_islandSplit} fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh})");
+                (_ptot > 2000.0 || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] setupMarks={_setupMarkSum:F1} setupUnmarked={_pms(_ph0,_phSetup) - _setupMarkSum:F1} corridorNetInSetup={_setupNetMs:F1} corridorNetTotal={_netMs:F1} {_islandSplit} fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh}) mem=[heap {GC.GetTotalMemory(false) >> 20}MB, this carve {(GC.GetTotalMemory(false) - _carveMem0) / 1048576.0:+0;-0}MB; setup {_setupMemStr}]");
 
             if (_dumpZonesRemaining > 0)
             {
@@ -834,6 +839,11 @@ namespace ProceduralTerrain
         // time since the previous mark under label; per-thread, reset per carve.
         [ThreadStatic] static List<(string label, double ms)>? _setupMarks;
         [ThreadStatic] static long _setupMarkT;
+        // Managed-heap growth per setup step (GC.GetTotalMemory: PROCESS-wide, so only meaningful with one carving thread —
+        // rollingthreads=1). A collection mid-step can make a step read negative.
+        [ThreadStatic] static List<(string label, long bytes)>? _setupMemMarks;
+        [ThreadStatic] static long _setupMemT, _carveMem0;
+        [ThreadStatic] static string? _setupMemStr;
         [ThreadStatic] static string? _setupTopStr;
         [ThreadStatic] static double _setupMarkSum, _setupNetMs;
         [ThreadStatic] static string? _islandSplit;
@@ -858,7 +868,7 @@ namespace ProceduralTerrain
                 for (int i = 0; i < n && i < p.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(p[i]); h *= 1099511628211UL; }
             return h;
         }
-        static void SetupMarkReset() { _nbrBuildMs = 0; _nbrWaitMs = 0; _netMs = 0; _nbrBuilds = 0; (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
+        static void SetupMarkReset() { _nbrBuildMs = 0; _nbrWaitMs = 0; _netMs = 0; _nbrBuilds = 0; (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); (_setupMemMarks ??= new List<(string, long)>()).Clear(); _setupMemT = _carveMem0 = GC.GetTotalMemory(false); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
         static void SetupMark(string label)
         {
             if (_captureField)
@@ -874,6 +884,14 @@ namespace ProceduralTerrain
             long t = System.Diagnostics.Stopwatch.GetTimestamp();
             _setupMarks?.Add((label, (t - _setupMarkT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
             _setupMarkT = t;
+            long m = GC.GetTotalMemory(false); _setupMemMarks?.Add((label, m - _setupMemT)); _setupMemT = m;
+        }
+        static string SetupMemTop(int n)
+        {
+            if (_setupMemMarks == null || _setupMemMarks.Count == 0) return "";
+            var agg = new Dictionary<string, long>();
+            foreach (var (l, b) in _setupMemMarks) agg[l] = (agg.TryGetValue(l, out var v) ? v : 0) + b;
+            return string.Join(" ", agg.OrderByDescending(kv => Math.Abs(kv.Value)).Take(n).Select(kv => $"{kv.Key}={kv.Value / 1048576.0:+0;-0}MB"));
         }
         static string SetupTop(int n)
         {
@@ -1619,8 +1637,10 @@ namespace ProceduralTerrain
                 bool firstBlobViz = true;   // only the first surface_blobs mode clears the zone overlay; later ones append
                 SetupMark("runinit");
                 string? prevMode = null;
+                bool fullResSurf = cvXZ == 1 && cvY == 1 && Math.Max(_bakeCoarseXZ, 1) == 1 && Math.Max(_bakeCoarseY, 1) == 1;
                 foreach (var mode in pipeline)
                 {
+                    _zoneSurf.on = false;
                     if (prevMode != null) SetupMark(prevMode);
                     prevMode = mode.Name;
                     int mi = mode.PipelineIndex;
@@ -1650,6 +1670,12 @@ namespace ProceduralTerrain
                         int cc = (cw4 / 2) * cw4 + (cw4 / 2);
                         float maxR = _cb.bkModeParams![mi][0][cc];           // amplitude = MAX radius / gate
                         if (maxR <= 0f) { continue; }
+                        // In-zone surface samples read this carve's own field (full res only — see ZoneSurf).
+                        if (fullResSurf)
+                            _zoneSurf = new ZoneSurf { on = true, ox = ox, oz = oz, overlap = overlap, cw4 = cw4, ch = ch, bh = bh,
+                                                       upTo = mi, s = s, extLoS = extLoS2, buf = _zoneSurf.buf };
+                        long sh0 = _surfHits, sr0 = _surfReused, sc0 = _surfComputed, st0 = _surfTicks;
+                        long tBlob0 = System.Diagnostics.Stopwatch.GetTimestamp();
                         float minR = _cb.bkModeParams![mi][2][cc];           // minradius (0 ⇒ fixed radius)
                         if (minR < 0f) minR = 0f; if (minR > maxR) minR = maxR;
                         // Stamp shape: oriented along the (composed) surface normal stored per blob.
@@ -1859,11 +1885,22 @@ namespace ProceduralTerrain
                         // default lattice SCATTER entirely, else coverage=1 carves blobs across the whole biome (the
                         // "purple ticks everywhere, no ring" bug). The guard on the outer loop makes it run zero iterations.
                         SetupMark(mode.Name + ":params");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
+                        // Tile seeds: XZ + surface snap.
+                        void SeedXZ(int a, int b, out float sx, out float sz) { sx = (a + Hash(a, b, 0)) * L; sz = (b + Hash(b+7, a-3, 0)) * L; }
+                        void SeedSurface(float sx, float sz, out float g, out float gx, out float gz)
+                        {
+                            g  = ComposedSurfaceSample(sx, sz, wg, mi);
+                            gx = (ComposedSurfaceSample(sx+h,sz,wg,mi) - ComposedSurfaceSample(sx-h,sz,wg,mi)) / (2f*h);
+                            gz = (ComposedSurfaceSample(sx,sz+h,wg,mi) - ComposedSurfaceSample(sx,sz-h,wg,mi)) / (2f*h);
+                        }
                         for (int li = li0; li <= li1 && pathSource < 0.5f; li++)
                         for (int lj = lj0; lj <= lj1; lj++)
                         for (int lk = lk0; lk <= lk1; lk++)
                         {
-                            float px = (li + Hash(li, lj, tile ? 0 : lk)) * L, pz = (lj + Hash(lj+7, li-3, tile ? 0 : lk)) * L, py = (lk + Hash(lk+13, li+5, lj-2)) * L;
+                            float px, pz;
+                            if (tile) SeedXZ(li, lj, out px, out pz);
+                            else { px = (li + Hash(li, lj, lk)) * L; pz = (lj + Hash(lj+7, li-3, lk)) * L; }
+                            float py = (lk + Hash(lk+13, li+5, lj-2)) * L;
                             float nx, ny, nz; Vector3 ctr;
                             if (tile)
                             {
@@ -1872,9 +1909,7 @@ namespace ProceduralTerrain
                                 // N from its gradient. Accuracy is VERIFIED via the occlusion overlay (purple must poke
                                 // out of the terrain). ComposedSurfaceHeight returns the OUTER surface, so no openAbove needed.
                                 if (lk != lk0) continue;
-                                float ghc = ComposedSurfaceSample(px, pz, wg, mi);
-                                float ggx = (ComposedSurfaceSample(px+h,pz,wg,mi) - ComposedSurfaceSample(px-h,pz,wg,mi)) / (2f*h);
-                                float ggz = (ComposedSurfaceSample(px,pz+h,wg,mi) - ComposedSurfaceSample(px,pz-h,wg,mi)) / (2f*h);
+                                SeedSurface(px, pz, out float ghc, out float ggx, out float ggz);
                                 nx = -ggx; ny = 1f; nz = -ggz;
                                 float nl = Mathf.Sqrt(nx*nx+ny*ny+nz*nz); if (nl < 1e-4f) continue; nx/=nl; ny/=nl; nz/=nl;
                                 ctr = new Vector3(px, ghc, pz);
@@ -2750,6 +2785,15 @@ namespace ProceduralTerrain
                             }
                         }
                         SetupMark(mode.Name + ":connectors");   // sub-span of this mode (contiguous: the parts sum to the mode's time)
+                        _zoneSurf.on = false;
+                        {
+                            double blobMs = (System.Diagnostics.Stopwatch.GetTimestamp() - tBlob0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                            long nc = _surfComputed - sc0;
+                            if (blobMs > 500.0 || System.Threading.Interlocked.Increment(ref _surfLogN) <= 20)
+                                Log.LogInfo($"[PT-surfnode] zone ({ox},{oz}) {mode.Name} cv={cvXZ}x{cvY} {blobMs:F0}ms: nodes computed={nc} " +
+                                    $"({((_surfTicks - st0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / Math.Max(nc, 1)):F2}ms each) " +
+                                    $"reused(in-zone)={_surfReused - sr0} cached={_surfHits - sh0}");
+                        }
                         Log.LogDebug($"[PT-blobs] centers={centers.Count} L={L:F0} rad=[{minR:F1},{maxR:F1}] stretchN={stretchN:F1} carve={carve} branches={branchEvents} branchprob={branchProb:F2} flow={flowSteer:F2} hub={hubSeek:F2} maxreach={maxChainReach:F0}m ridgeratio={ridgeRatio:F1} solidVoxels={dbgHit} curv=[{curvMin:F3},{curvMax:F3}] shafts={shaftStamps.Count}");
                         if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
                         else eikDirty = true;
@@ -2853,6 +2897,26 @@ namespace ProceduralTerrain
 
         // ONE final per-voxel stage: crossfade the composed field back toward the base by the profile floor fade,
         // the river dome and the location factor. Shared by the carve and the composed surface.
+        internal static float EffectiveH(float h0, float wx, float wz, WorldGenerator wg)
+            => Plugin._canvasInjection ? h0 : HeightmapMode.ApplyAll(h0, wx, wz, wg);
+
+        // The surface of one column of the running field (full-res Y, run[rbase + cy]): the carve's per-voxel tail —
+        // surface correction, per-mode floor, profile floor fade, river protection — then the topmost crossing.
+        // Shared by the composed surface and the full-res carve's in-zone surface lookup (ZoneSurf).
+        internal static float ColumnSurface(float[] run, int rbase, float[] buf, int bh, float extLoS, float s,
+            float wx, float wz, WorldGenerator wg, float hCell, float effH, CaveProfile prof, float modeFloorY)
+        {
+            float floorY = ProfileFloorY(effH, prof.floorDepth, prof.floorLevel);
+            RiverColumn(wx, wz, wg, out float rs, out float rdt);
+            for (int cy = 0; cy < bh; cy++)
+            {
+                float worldY = extLoS + cy * s, baseSDF = worldY - effH;
+                float combined = ModeFloorClamp(run[rbase + cy] + SurfaceCorr(hCell, effH), worldY, modeFloorY);
+                buf[cy] = FinalVoxel(baseSDF, combined, worldY, floorY, prof.floorFade, rs, rdt, 1f);
+            }
+            return SurfaceElevation(buf, 0, bh, extLoS, s);
+        }
+
         // Per-mode floor: intersect the carve with the half-space above the (column-interpolated) floor Y.
         internal static float ModeFloorClamp(float combined, float worldY, float modeFloorY)
             => modeFloorY > -1e8f ? Math.Min(combined, worldY - modeFloorY) : combined;
@@ -3234,7 +3298,11 @@ namespace ProceduralTerrain
             static bool _init, _ok;
             static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), float[]?> _cache = new();
 
-            public static void Clear() => _cache.Clear();
+            public static void Clear() { _cache.Clear(); _count = 0; }
+            // Bounded: a pure function of (zone, world), so dropping it all just means rebuilding grids as they're asked
+            // for. Without a bound the whole-world bake left one grid per zone it touched (measured: ~194 MB and growing).
+            const int Cap = 4096;   // zones (~17 KB each → ~70 MB)
+            static int _count;
 
             static void Init()
             {
@@ -3259,6 +3327,7 @@ namespace ProceduralTerrain
                     var data   = new HeightmapBuilder.HMBuildData(center, Wv, 1f, false, wg);
                     _build!.Invoke(_builder, new object[] { data });
                     var list = data.m_baseHeights;
+                    if (System.Threading.Interlocked.Increment(ref _count) > Cap) Clear();
                     return (list != null && list.Count >= Num * Num) ? list.ToArray() : null;
                 }
                 catch (System.Exception e) { Log.LogWarning($"[ProceduralTerrain] VanillaHeight build failed: {e.Message}"); return null; }
@@ -3306,11 +3375,64 @@ namespace ProceduralTerrain
         static readonly System.Collections.Concurrent.ConcurrentQueue<(int, int, int)> _composedSurfOrder = new();
         internal static void ClearComposedSurfCache() { _composedSurfCache.Clear(); while (_composedSurfOrder.TryDequeue(out _)) { } }
 
+        [ThreadStatic] internal static long _surfHits, _surfReused, _surfComputed, _surfTicks;   // SurfNode counters (this thread)
+
+        // A full-res carve's own field as the surface source for nodes inside its zone (no second pipeline run): the
+        // carve's field at bake resolution IS the composed column there (same blend, extent, bake and compose calls).
+        // Only the zone's OWNED columns (composed resolves a point to its owning zone) at exact column positions.
+        internal struct ZoneSurf
+        {
+            public bool on; public int ox, oz, overlap, cw4, ch, bh, upTo; public float s, extLoS;
+            public float[] buf;
+            public bool TryGet(float wx, float wz, int stage, WorldGenerator wg, out float v)
+            {
+                v = 0f;
+                if (!on || stage != upTo) return false;
+                var (zx, zz) = ZoneOriginFromWorld(wx, wz, s);
+                if (zx != ox || zz != oz) return false;
+                float fx = wx / s - (ox - overlap), fz = wz / s - (oz - overlap);
+                int cx = Mathf.RoundToInt(fx), cz = Mathf.RoundToInt(fz);
+                if (Math.Abs(fx - cx) > 1e-3f || Math.Abs(fz - cz) > 1e-3f || (uint)cx >= (uint)cw4 || (uint)cz >= (uint)cw4) return false;
+                int cell = cx * cw4 + cz;
+                bool any = false;
+                foreach (var m in _pipeline)
+                {
+                    int mi = m.PipelineIndex;
+                    if (mi >= upTo) break;
+                    if (m is SurfaceBlobs || mi < 0) continue;
+                    if (_cb.bkModeParams![mi][0][cell] > 0f) { any = true; break; }
+                }
+                float h0 = GroundHeight(wx, wz, wg), effH = EffectiveH(h0, wx, wz, wg);
+                if (!any) { v = effH; return true; }
+                if (buf == null || buf.Length < bh) buf = new float[bh];
+                v = ColumnSurface(_runSDF!, cell * ch, buf, bh, extLoS, s, wx, wz, wg, _composeHCell![cell], effH,
+                                  _blendedProfs![cell], _composeModeFloorY![cell]);
+                if (_zoneSurfChecks < 40)   // measured agreement with the composed function (first few only)
+                {
+                    _zoneSurfChecks++;
+                    var self = this; _zoneSurf.on = false;
+                    float comp = ComposedSurfaceHeight(wx, wz, wg, stage);
+                    _zoneSurf = self;
+                    Log.LogInfo($"[PT-zonesurf] ({wx:F0},{wz:F0}) stage={stage} carve={v:F3} composed={comp:F3} Δ={v - comp:+0.000;-0.000}");
+                }
+                return true;
+            }
+        }
+        [ThreadStatic] internal static ZoneSurf _zoneSurf;
+        static int _zoneSurfChecks, _surfLogN;
+
         static float SurfNode(int gx, int gz, WorldGenerator wg, int upTo)
         {
             var key = (gx, gz, upTo);
-            if (_composedSurfCache.TryGetValue(key, out var v)) return v;
-            v = ComposedSurfaceHeight(gx * SurfGridStep, gz * SurfGridStep, wg, upTo);
+            if (_composedSurfCache.TryGetValue(key, out var v)) { _surfHits++; return v; }
+            float nx = gx * SurfGridStep, nz = gz * SurfGridStep;
+            if (_zoneSurf.TryGet(nx, nz, upTo, wg, out v)) _surfReused++;
+            else
+            {
+                long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                v = ComposedSurfaceHeight(nx, nz, wg, upTo);
+                _surfComputed++; _surfTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+            }
             if (_composedSurfCache.TryAdd(key, v))
             {
                 _composedSurfOrder.Enqueue(key);
@@ -3429,11 +3551,42 @@ namespace ProceduralTerrain
             finally { _composedCtx = BlendCtx.Capture(); saved.Install(); _coarseOverrideXZ = savedOverride; }
         }
 
+        static int _composedNoNoiseLogs;
+        // Per-thread cost split of ComposedSurfaceHeight (diagnostics; read + reset by CsProfReport).
+        [ThreadStatic] static long _csCalls, _csVanilla, _csBlendT, _csTailT, _csTotT;
+        [ThreadStatic] static long[]? _csModeT;
+        [ThreadStatic] static int[]? _csModeN;
+        internal static void CsProfReset() { _csCalls = _csVanilla = _csBlendT = _csTailT = _csTotT = 0; _csModeT = null; _csModeN = null; }
+        internal static string CsProfReport()
+        {
+            double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"calls={_csCalls} knownVanilla={_csVanilla} total={_csTotT * f:F0}ms blend(point+zone weights)={_csBlendT * f:F0}ms surface={_csTailT * f:F0}ms modes=[");
+            if (_csModeT != null)
+                for (int i = 0; i < _csModeT.Length; i++)
+                    if (_csModeN![i] > 0) sb.Append($" {i}:{(_pipeline.Length > i ? _pipeline[i].GetType().Name : "?")} n={_csModeN[i]} {_csModeT[i] * f:F0}ms");
+            sb.Append(" ]");
+            return sb.ToString();
+        }
+
         internal static float ComposedSurfaceHeight(float wx, float wz, WorldGenerator? wg, int upTo = int.MaxValue)
+        {
+            long _csT0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { return ComposedSurfaceHeightCore(wx, wz, wg, upTo); }
+            finally { _csCalls++; _csTotT += System.Diagnostics.Stopwatch.GetTimestamp() - _csT0; }
+        }
+        static float ComposedSurfaceHeightCore(float wx, float wz, WorldGenerator? wg, int upTo)
         {
             if (wg == null) return 0f;
             float h0 = GroundHeight(wx, wz, wg);
-            if (_noisePool == null || _noisePool.Length < 8) return h0;
+            // Placement can ask before any carve has run (a login served entirely from the bake): set the noise up here,
+            // the same way the carve does, rather than answering with vanilla height.
+            if (_noisePool == null && wg.m_world != null && wg.m_world.m_seed != 0) InitNoise();
+            if (_noisePool == null || _noisePool.Length < 8)
+            {
+                if (_composedNoNoiseLogs++ < 5) Log.LogWarning($"[PT-composed] no terrain noise yet at ({wx:F0},{wz:F0}) (world seed not known) — answering VANILLA height {h0:F2}");
+                return h0;
+            }
             float s = ActiveScale();
             int overlap = _overlap;
             int savedOverride = _coarseOverrideXZ;
@@ -3444,9 +3597,11 @@ namespace ProceduralTerrain
             _coarseOverrideY  = Math.Max(_bakeCoarseY, 1);
             try
             {
+                long _tb0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 BlendPointIntoCell0(wx, wz, s, overlap, wg, out float cellX, out float cellZ, out bool knownVanilla, out int extLo, out int extHi);
-                float effH = Plugin._canvasInjection ? h0 : HeightmapMode.ApplyAll(h0, wx, wz, wg);
-                if (knownVanilla) return effH;   // the carve skips all mode machinery here (VanillaFill)
+                _csBlendT += System.Diagnostics.Stopwatch.GetTimestamp() - _tb0;
+                float effH = EffectiveH(h0, wx, wz, wg);
+                if (knownVanilla) { _csVanilla++; return effH; }   // the carve skips all mode machinery here (VanillaFill)
 
                 int bh = extHi - extLo + 1;   // the zone's canonical extent, as the carve builds it
                 float extLoS = extLo * s;
@@ -3465,8 +3620,10 @@ namespace ProceduralTerrain
                 var args = new BakeCellArgs { worldX = cellX, worldZ = cellZ, cx4 = 0, cz4 = 0, cellIdx = 0, cw4 = 1, bh = bh,
                                               s = s, extLoS = extLoS, wg = wg };
                 bool any = false;
+                if (_csModeT == null || _csModeT.Length < pLen) { _csModeT = new long[pLen]; _csModeN = new int[pLen]; }
                 foreach (var mode in pipe)
                 {
+                    long _tm0 = System.Diagnostics.Stopwatch.GetTimestamp();
                     if (mode is SurfaceBlobs) continue;   // zone-field brush (reads neighbouring cells): not evaluable per column
                     int mi = mode.PipelineIndex;
                     if (mi >= upTo) break;                // the surface as the mode at upTo sees it (its incoming field)
@@ -3480,19 +3637,13 @@ namespace ProceduralTerrain
                     int halfWin = Mathf.RoundToInt(_blendedProfs![0].composeSmoothY);
                     ComposeCellColumn(mode.Blend, mode.BlendK * scale2, _cb.bkModeAux[mi][0], 0, run, 0, bh, 1, bh, extLoS, s, hCell, halfWin, scale2);
                     any = true;
+                    _csModeN![mi]++; _csModeT![mi] += System.Diagnostics.Stopwatch.GetTimestamp() - _tm0;
                 }
                 if (!any) return effH;
 
-                var prof = _blendedProfs![0];
-                float floorY = ProfileFloorY(effH, prof.floorDepth, prof.floorLevel);
-                RiverColumn(wx, wz, wg, out float rs, out float rdt);
-                for (int cy = 0; cy < bh; cy++)
-                {
-                    float worldY = extLoS + cy * s, baseSDF = worldY - effH;
-                    float combined = ModeFloorClamp(run[cy] + SurfaceCorr(hCell, effH), worldY, _composeModeFloorY[0]);
-                    buf[cy] = FinalVoxel(baseSDF, combined, worldY, floorY, prof.floorFade, rs, rdt, 1f);
-                }
-                return SurfaceElevation(buf, 0, bh, extLoS, s);
+                long _tt0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                try { return ColumnSurface(run, 0, buf, bh, extLoS, s, wx, wz, wg, hCell, effH, _blendedProfs![0], _composeModeFloorY[0]); }
+                finally { _csTailT += System.Diagnostics.Stopwatch.GetTimestamp() - _tt0; }
             }
             finally
             {
@@ -3724,7 +3875,7 @@ namespace ProceduralTerrain
                     if (!_heightCache.TryGetValue(hKey, out h))
                     {
                         h = GroundHeight(worldX, worldZ, wg);
-                        if (!_parallelBakeActive) _heightCache[hKey] = h;
+                        if (!_parallelBakeActive && _heightCache.TryAdd(hKey, h)) NoteHeightCacheAdd();
                     }
                 }
                 if (!Plugin._canvasInjection) h = HeightmapMode.ApplyAll(h, worldX, worldZ, wg);
@@ -3916,6 +4067,10 @@ namespace ProceduralTerrain
             // carves any zone it skins on the main thread).
             bool srvGenerated = ZNet.instance != null && ZNet.instance.IsDedicated() && _isGen != null && (bool)_isGen.Invoke(__instance, new object[] { zoneID })!;
             if (Plugin.CorridorHold && !srvGenerated) { Plugin.NoteHold($"zone {zoneID.x},{zoneID.y}"); __result = false; return false; }
+            {   // login hold: the zones around where the player will appear wait for their full-res bake, generated or not
+                var (lox, loz) = ZonePrefetcher.ZoneOrigin(zoneID.x, zoneID.y);
+                if (LoginBakeHold.Holds(lox, loz)) { __result = false; return false; }
+            }
             if (!ZonePrefetcher.Active) return true;                        // feature off (or dedicated server) → vanilla, no gating
             if (mode != ZoneSystem.SpawnMode.Full && mode != ZoneSystem.SpawnMode.Ghost) return true;
             if (_isGen != null && (bool)_isGen.Invoke(__instance, new object[] { zoneID })!) return true;  // already generated → don't block revisits
