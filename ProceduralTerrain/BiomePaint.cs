@@ -24,7 +24,7 @@ namespace ProceduralTerrain
 
         static void Postfix(float wx, float wy, ref Heightmap.Biome __result)   // wy is world Z
         {
-            if (__result != Heightmap.Biome.Ocean || _in || !Plugin._canvasInjection) return;
+            if (__result != Heightmap.Biome.Ocean || _in) return;
             // COARSE-CELL cache: GetHeight-per-ocean-query was a huge global cost. The island check is stable across a
             // 32 m cell → compute it once per cell, reuse for the rest.
             int cx = Mathf.FloorToInt(wx) >> CoarseShift, cz = Mathf.FloorToInt(wy) >> CoarseShift;

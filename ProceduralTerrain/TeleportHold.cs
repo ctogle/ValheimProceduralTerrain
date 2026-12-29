@@ -38,6 +38,9 @@ namespace ProceduralTerrain
                 {
                     // destination known: hold on the loading screen (player not yet moved) until it is baked
                     if (ArrivalBakeHold.Holding(TargetPos(__instance))) { TeleportTimer(__instance) = 0f; return false; }
+                    // then, once vanilla has moved the player (timer > 2), keep the loading screen up below its 8 s
+                    // finish until Voxheim has skinned the same zones
+                    if (TeleportTimer(__instance) > 2f && ArrivalBakeHold.SkinHolding()) TeleportTimer(__instance) = Mathf.Min(TeleportTimer(__instance), 7f);
                     return true;
                 }
                 float held = Time.realtimeSinceStartup - _startedAt;

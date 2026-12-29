@@ -959,7 +959,6 @@ namespace ProceduralTerrain
         internal static bool  _lodUnderground      = true;   // auto-hide the distant LOD terrain while the player is underground (in a cave/tunnel)
         internal static volatile bool _playerUnderground;    // updated each Update from player Y vs the carved surface
         const float LOD_UndergroundMargin = 4f;              // metres below surface before we consider the player "underground"
-        internal static bool  _canvasInjection     = false;  // CANVAS mode: compose heightmap modes (caldera) INTO WorldGenerator.GetBiomeHeight so terrain/locations/veg conform natively (Better-Continents style). off = legacy (heightmap modes applied in the carve).
         [System.ThreadStatic] internal static bool _inCanvas;  // re-entry guard: while composing the canvas, GetBiomeHeight returns RAW vanilla (so heightmap modes see the un-canvased base, no recursion/double)
         internal static bool  _debugViz            = false;  // DEBUG: draw see-through overlay lines for brush seeds/paths (tunnels now, spines later)
         internal static bool  _vegViz              = false;  // DEBUG: per-tree conform line — green=kept, red=rejected, grey=vanilla(surfH miss)
@@ -2360,8 +2359,8 @@ namespace ProceduralTerrain
                     for (int ix = 0; ix < res; ix++)
                     {
                         float wx = cx + (ix - res / 2) * step, wz = cz + (iz - res / 2) * step;
-                        float b = GroundHeight(wx, wz, wg);
-                        float c = HeightmapMode.ApplyAll(b, wx, wz, wg);
+                        float c = GroundHeight(wx, wz, wg);   // composed (canvas)
+                        bool wasC = _inCanvas; _inCanvas = true; float b; try { b = wg.GetHeight(wx, wz); } finally { _inCanvas = wasC; }   // raw vanilla (uncached: never seed the shared height cache from a raw read)
                         baseH[iz * res + ix] = b; compH[iz * res + ix] = c;
                         if (b < bmin) bmin = b; if (b > bmax) bmax = b; if (c < bmin) bmin = c; if (c > bmax) bmax = c;
                         float d = Mathf.Abs(c - b); if (d > dmax) dmax = d;

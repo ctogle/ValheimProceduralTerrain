@@ -480,8 +480,6 @@ namespace ProceduralTerrain
                             _hideMist = (v == "1" || v == "true");
                         if (k == "lodunderground")
                             _lodUnderground = !(v == "0" || v == "false");
-                        if (k == "canvasinjection")
-                            _canvasInjection = (v == "1" || v == "true");
                         if (k == "debugviz")
                             DebugViz.Enabled = _debugViz = (v == "1" || v == "true");
                         if (k == "vizmode")

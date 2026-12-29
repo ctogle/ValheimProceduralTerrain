@@ -260,7 +260,7 @@ namespace ProceduralTerrain
             else if (heightGrid == null && Plugin._dbgSurfH == null && Plugin._composeDumpSb == null && !_noNbrReuse
                 && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out _, out _))
             { nbFillReused = true; }   // fill-only reuse (setup still ran): EnsureFixpoint built this raw field as a neighbour
-            else if (anyPipelineActive && (any3dActive || !Plugin._canvasInjection))
+            else if (anyPipelineActive && any3dActive)
                 FillPhase1(buf, bw, bh, extLo, s, ox, oz, overlap, wg, cw4, nearbyLocs, heightGrid);
             else
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
@@ -744,7 +744,7 @@ namespace ProceduralTerrain
                 long _yt0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 float g0 = GroundHeight(wx, wz, wg);
                 long _yt1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                float h = HeightmapMode.ApplyAll(g0, wx, wz, wg) / s;
+                float h = g0 / s;   // g0 already carries the heightmap modes (canvas)
                 long _yt2 = System.Diagnostics.Stopwatch.GetTimestamp();
                 ybGround += _yt1 - _yt0; ybApply += _yt2 - _yt1; ybN++;
                 if (h < minH) { minH = h; minWX = wx; minWZ = wz; }
@@ -1235,7 +1235,7 @@ namespace ProceduralTerrain
             var nearby = NearbyLocs(ox, oz, w, s);
             BakeSdfSetup(ox, oz, overlap, s, extLo, bhZ, bwZ, cw4, wg, nearby);
             ModeActivity(knownVanilla, out bool anyActive, out bool any3d);
-            if (anyActive && (any3d || !Plugin._canvasInjection))
+            if (anyActive && any3d)
                 FillPhase1(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, cw4, nearby);
             else
                 VanillaFill(buf, bwZ, bhZ, extLo, s, ox, oz, overlap, wg, null);
@@ -2920,7 +2920,7 @@ namespace ProceduralTerrain
         // ONE final per-voxel stage: crossfade the composed field back toward the base by the profile floor fade,
         // the river dome and the location factor. Shared by the carve and the composed surface.
         internal static float EffectiveH(float h0, float wx, float wz, WorldGenerator wg)
-            => Plugin._canvasInjection ? h0 : HeightmapMode.ApplyAll(h0, wx, wz, wg);
+            => h0;   // heightmap modes are already in h0 (composed into GetBiomeHeight — CanvasInjection)
 
         // The surface of one column of the running field (full-res Y, run[rbase + cy]): the carve's per-voxel tail —
         // surface correction, per-mode floor, profile floor fade, river protection — then the topmost crossing.
@@ -3913,9 +3913,8 @@ namespace ProceduralTerrain
                         if (!_parallelBakeActive && _heightCache.TryAdd(hKey, h)) NoteHeightCacheAdd();
                     }
                 }
-                if (!Plugin._canvasInjection) h = HeightmapMode.ApplyAll(h, worldX, worldZ, wg);
                 if (_captureField) { _capHHash ^= (uint)BitConverter.SingleToInt32Bits(h); _capHHash *= 1099511628211UL; }   // pt_nbrcheck: ground heights the fill used
-                // (canvas off → compose heightmap modes here; canvas on → already in context.Heights (GetBiomeHeight)
+                // (heightmap modes are already in h: composed into GetBiomeHeight — CanvasInjection)
                 float locFac     = 1f;
                 float locSuppress = 0f, locDomeTop = 1e9f;   // dome over the location (1e9 = full column / off)
                 RiverColumn(worldX, worldZ, wg, out float riverSuppress, out float riverDomeTop);   // per-column strength + dome top; band applied per-voxel below

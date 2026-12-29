@@ -20,6 +20,39 @@ namespace ProceduralTerrain
         // function of (wx,wz)+config → seam-free.
         public abstract float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P);
 
+        // Each parameterization's own params; the params EVERY heightmap mode shares are appended after them.
+        protected abstract (string name, float def)[] ModeParams { get; }
+        (string name, float def)[]? _allParams;
+        protected sealed override (string name, float def)[] ParamSpec
+        {
+            get
+            {
+                if (_allParams != null) return _allParams;
+                var own = ModeParams; var all = new (string, float)[own.Length + 1];
+                own.CopyTo(all, 0);
+                all[own.Length] = ("ashlandsedgefade", 0f);   // fade this mode's whole effect to 0 over this many m inside the Ashlands border (0 = off)
+                return _allParams = all;
+            }
+        }
+        int EdgeFadeIdx => ModeParams.Length;
+
+        // THE per-mode step (ApplyAll and DunesHeightmap.DeltaAt both use it): the mode's Compose, then the shared fades.
+        internal float ComposeFaded(float before, float wx, float wz, WorldGenerator wg, float[] P)
+        {
+            float h = Compose(before, wx, wz, wg, P);
+            int efi = EdgeFadeIdx;
+            if (efi < P.Length && P[efi] > 0f) h = before + (h - before) * AshlandsEdgeFade(wx, wz, P[efi]);
+            return h;
+        }
+
+        // 0 at/outside vanilla's Ashlands border, 1 once fadeM metres inside it (GetAshlandsOceanGradient = signed metres/300).
+        static float AshlandsEdgeFade(float wx, float wz, float fadeM)
+        {
+            float d = WorldGenerator.GetAshlandsOceanGradient(wx, wz) * 300f;
+            float t = Mathf.Clamp01(d / fadeM);
+            return t * t * (3f - 2f * t);
+        }
+
         // Heightmap modes act at the surface level, so they contribute NO SDF to the voxel compose.
         public override void BakeColumn(ref CarveBuffers cb, in BakeCellArgs args)
         {
@@ -57,7 +90,7 @@ namespace ProceduralTerrain
                     if (P == null || P.Length == 0 || P[0] <= 0f) continue;
                 }
                 float before = h;
-                h = hm.Compose(before, wx, wz, wg, P);
+                h = hm.ComposeFaded(before, wx, wz, wg, P);
                 // measure over/underflow: NaN/Inf OR an implausible DELTA from vanilla (a caldera can't move the surface
                 // ~400m+). A −900m datum is finite and small-magnitude but still explodes ComputeYBounds → cork.
                 if (_anomalyN < 40 && (float.IsNaN(h) || float.IsInfinity(h) || Mathf.Abs(h - VanillaBase) > 400f) && !IsBad(before))
@@ -100,6 +133,39 @@ namespace ProceduralTerrain
         // Vanilla (un-composed) height at the current column, set by ApplyAll before any mode runs. Lets a later mode
         // (e.g. dunes) see the cumulative displacement from EARLIER modes (e.g. a caldera) WITHOUT referencing them.
         [System.ThreadStatic] internal static float VanillaBase;
+
+
+        // ---- shared deterministic value-noise / fBM for every heightmap parameterization ----
+        protected static float VHash(int ix, int iz, int seed)
+        {
+            uint n = (uint)(ix * 374761393) + (uint)(iz * 668265263) + (uint)(seed * 1442695041);
+            n = (n ^ (n >> 13)) * 1274126177u; n ^= n >> 16;
+            return (n & 0xFFFFFF) / 16777215f;
+        }
+        protected static float VNoise(float x, float z, int seed)
+        {
+            int ix = Mathf.FloorToInt(x), iz = Mathf.FloorToInt(z); float fx = x - ix, fz = z - iz;
+            float a = VHash(ix, iz, seed), b = VHash(ix + 1, iz, seed), c = VHash(ix, iz + 1, seed), d = VHash(ix + 1, iz + 1, seed);
+            float u = Smooth01(fx), v = Smooth01(fz);
+            return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
+        }
+        protected static float FBM(float x, float z, int seed, int oct)
+        {
+            float s = 0f, amp = 0.5f, f = 1f, norm = 0f;
+            for (int i = 0; i < oct; i++) { s += amp * (VNoise(x * f, z * f, seed + i * 17) * 2f - 1f); norm += amp; amp *= 0.5f; f *= 2f; }
+            return s / norm;
+        }
+        // Gradient (Perlin) noise, about -0.7..0.7. Quintic fade.
+        protected static float GNoise(float x, float z, int seed)
+        {
+            int ix = Mathf.FloorToInt(x), iz = Mathf.FloorToInt(z); float fx = x - ix, fz = z - iz;
+            float G(int i, int j, float dx, float dz) { float a = VHash(i, j, seed) * 6.2831853f; return Mathf.Cos(a) * dx + Mathf.Sin(a) * dz; }
+            float u = fx * fx * fx * (fx * (fx * 6f - 15f) + 10f), v = fz * fz * fz * (fz * (fz * 6f - 15f) + 10f);
+            float n00 = G(ix, iz, fx, fz), n10 = G(ix + 1, iz, fx - 1f, fz), n01 = G(ix, iz + 1, fx, fz - 1f), n11 = G(ix + 1, iz + 1, fx - 1f, fz - 1f);
+            float a0 = n00 + (n10 - n00) * u, a1 = n01 + (n11 - n01) * u;
+            return a0 + (a1 - a0) * v;
+        }
+        protected static float Smooth01(float t) { t = Mathf.Clamp01(t); return t * t * (3f - 2f * t); }
 
         // Biomes this mode is enabled in (amplitude>0) — the per-point apply gate / site biome mask.
         internal int EnabledBiomeMask()

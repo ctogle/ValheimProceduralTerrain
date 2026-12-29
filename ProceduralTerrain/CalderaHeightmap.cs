@@ -81,7 +81,7 @@ namespace ProceduralTerrain
             ("erosionweight",  1f),     // 52 scales the FlowErosion drainage overlay (1 = full, 0 = OFF and skips the patch
                                         //    build entirely → no per-caldera cost). Per-mode: e.g. ocean off, ashlands on.
         };
-        protected override (string name, float def)[] ParamSpec => _spec;
+        protected override (string name, float def)[] ModeParams => _spec;
 
         // per-caldera resolved parameters (rolled once per centre), shared by the per-column Profile and the grid build
         internal struct CP
@@ -358,25 +358,6 @@ namespace ProceduralTerrain
         internal static void ClearCache() { lock (_lock) _cache.Clear(); }
 
         // ---- deterministic value-noise + fBM / ridged ----
-        static float VHash(int ix, int iz, int seed)
-        {
-            uint n = (uint)(ix * 374761393) + (uint)(iz * 668265263) + (uint)(seed * 1442695041);
-            n = (n ^ (n >> 13)) * 1274126177u; n ^= n >> 16;
-            return (n & 0xFFFFFF) / 16777215f;
-        }
-        static float VNoise(float x, float z, int seed)
-        {
-            int ix = Mathf.FloorToInt(x), iz = Mathf.FloorToInt(z); float fx = x - ix, fz = z - iz;
-            float a = VHash(ix, iz, seed), b = VHash(ix + 1, iz, seed), c = VHash(ix, iz + 1, seed), d = VHash(ix + 1, iz + 1, seed);
-            float u = Smooth01(fx), v = Smooth01(fz);
-            return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
-        }
-        static float FBM(float x, float z, int seed, int oct)
-        {
-            float s = 0f, amp = 0.5f, f = 1f, norm = 0f;
-            for (int i = 0; i < oct; i++) { s += amp * (VNoise(x * f, z * f, seed + i * 17) * 2f - 1f); norm += amp; amp *= 0.5f; f *= 2f; }
-            return s / norm;
-        }
         static float Ridged(float x, float z, int seed, int oct)
         {
             float s = 0f, amp = 0.5f, f = 1f, norm = 0f;
@@ -400,7 +381,6 @@ namespace ProceduralTerrain
                 }
         }
 
-        static float Smooth01(float t) { t = Mathf.Clamp01(t); return t * t * (3f - 2f * t); }
         static float Hash01(int a, int b, int c)
         { uint x = (uint)(a * 73856093) ^ (uint)(b * 19349663) ^ (uint)(c * 83492791); x ^= x >> 13; x *= 2246822519u; x ^= x >> 16; return (x & 0xFFFFFF) / 16777215f; }
         static float Lerp01(int hx, int hz, int chan, float lo, float hi) => Mathf.Lerp(lo, hi, Hash01(hx, hz, chan));

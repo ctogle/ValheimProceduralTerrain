@@ -25,8 +25,16 @@ namespace ProceduralTerrain
             ("coveragethresh",0.05f),   // 12 coverage threshold (higher = less dune-covered)
             ("reliefclear",   8f),      // 13 fade dunes where EARLIER modes already displaced the surface > this (m); 0 = ignore
             ("duneshelf",     0f),      // 14 lift the whole sand sea by this (m) under its coverage → shallow sea floor rises, the coast spreads
+            ("dunestyle",     0f),      // 15 0 = phase-skew layers (params 3-9), 1 = drifting ridged noise (params 16-20)
+            ("ridgedscale",   400f),    // 16 ridged: noise cell size (m); crests land ~1/3 of this apart
+            ("ridgedstretch", 3f),      // 17 ridged: stretch across the wind → crests line up into rows
+            ("winddrift",     40f),     // 18 ridged: wind azimuth drifts ± this (deg) around windangle
+            ("winddriftscale",3000f),   // 19 ridged: drift noise scale (m)
+            ("driftstep",     8f),      // 20 ridged: angle-bin spacing (deg); two neighbouring bins are blended
+            ("ridgedpow",     2f),      // 21 ridged: ridge exponent; higher = sharper crests, wider/flatter troughs
+            ("ridgedcross",   0f),      // 22 ridged: second octave turned this many deg from the first → crossing crest set / junctions
         };
-        protected override (string name, float def)[] ParamSpec => _spec;
+        protected override (string name, float def)[] ModeParams => _spec;
 
         public override float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P)
         {
@@ -45,7 +53,9 @@ namespace ProceduralTerrain
             if (reliefClear > 0.1f) clear = Smooth01((reliefClear - Mathf.Abs(baseH - VanillaBase)) / reliefClear);
             if (clear <= 0.001f) return baseH;
 
-            float hd = DuneField(wx, wz, windDeg, freq, warpA, warpF, k, pinch, rotDeg, smaxS);
+            float hd = P.Length > 20 && P[15] >= 0.5f
+                ? DriftRidged(wx, wz, windDeg, P[16], P[17], P[18], P[19], P[20], P.Length > 21 ? P[21] : 2f, P.Length > 22 ? P[22] : 0f)
+                : DuneField(wx, wz, windDeg, freq, warpA, warpF, k, pinch, rotDeg, smaxS);
             return baseH + (shelf + duneH * hd) * covMask * clear * Mathf.Clamp01(weight);
         }
 
@@ -56,6 +66,30 @@ namespace ProceduralTerrain
             float l2 = DuneLayer(wx, wz, Mathf.Cos(a2), Mathf.Sin(a2), freq * 1.08f, warpA, warpF, k, pinch, 61);
             float m = Mathf.Max(l1, l2);                                             // stable smooth-max (log-sum-exp)
             return m + Mathf.Log(Mathf.Exp(smaxS * (l1 - m)) + Mathf.Exp(smaxS * (l2 - m))) / smaxS;
+        }
+
+        // Ridged gradient noise (2 octaves), stretched across a wind direction that drifts slowly over the world.
+        // Rotating coordinates point-by-point would shear far from the origin, so the field is built at fixed angle
+        // bins (driftstep apart) and the two bins around the local angle are blended. 0..1.
+        static float DriftRidged(float wx, float wz, float windDeg, float scale, float stretch, float drift, float driftScale, float step, float pw, float cross)
+        {
+            step = Mathf.Max(1f, step); scale = Mathf.Max(1f, scale); stretch = Mathf.Max(0.1f, stretch);
+            float th = drift * Mathf.Clamp(FBM(wx / driftScale, wz / driftScale, 777, 2) / 0.6f, -1f, 1f);   // offset from windDeg
+            float b = Mathf.Floor(th / step), t = th / step - b;
+            return Mathf.Lerp(Ridged2(wx, wz, windDeg + b * step, scale, stretch, pw, cross), Ridged2(wx, wz, windDeg + (b + 1f) * step, scale, stretch, pw, cross), t);
+        }
+
+        static float Ridged2(float wx, float wz, float angDeg, float scale, float stretch, float pw, float cross)
+        {
+            float h = 0f, amp = 1f, f = 1f / scale, tot = 0f;
+            for (int o = 0; o < 2; o++)
+            {
+                float a = (angDeg + (o == 1 ? cross : 0f)) * Mathf.Deg2Rad, c = Mathf.Cos(a), s = Mathf.Sin(a);
+                float u = wx * c + wz * s, v = (-wx * s + wz * c) / stretch;
+                float r = Mathf.Clamp01(1f - Mathf.Abs(GNoise(u * f, v * f, 401 + o * 13) * 1.4f));
+                h += amp * Mathf.Pow(r, Mathf.Max(0.5f, pw)); tot += amp; amp *= 0.5f; f *= 2f;
+            }
+            return h / tot;
         }
 
         static float DuneLayer(float wx, float wz, float cw, float sw, float freq, float warpA, float warpF, float k, float pinch, int seed)
@@ -85,7 +119,7 @@ namespace ProceduralTerrain
                 int mi = hm.PipelineIndex; if (mi < 0) continue;
                 float[]? P = (bp != null && mi < bp.Length) ? bp[mi] : null;
                 if (P == null || P.Length == 0 || P[0] <= 0f) { if (!hm.Invades) continue; P = hm.SeedParams(); if (P == null || P.Length == 0 || P[0] <= 0f) continue; }
-                float before = h; h = hm.Compose(before, wx, wz, wg, P);
+                float before = h; h = hm.ComposeFaded(before, wx, wz, wg, P);
                 if (hm is DunesHeightmap) return h - before;                     // this mode's own delta (correct reliefclear)
             }
             return 0f;
@@ -99,25 +133,5 @@ namespace ProceduralTerrain
         }
 
         // ---- deterministic value-noise / fBM ----
-        static float VHash(int ix, int iz, int seed)
-        {
-            uint n = (uint)(ix * 374761393) + (uint)(iz * 668265263) + (uint)(seed * 1442695041);
-            n = (n ^ (n >> 13)) * 1274126177u; n ^= n >> 16;
-            return (n & 0xFFFFFF) / 16777215f;
-        }
-        static float VNoise(float x, float z, int seed)
-        {
-            int ix = Mathf.FloorToInt(x), iz = Mathf.FloorToInt(z); float fx = x - ix, fz = z - iz;
-            float a = VHash(ix, iz, seed), b = VHash(ix + 1, iz, seed), c = VHash(ix, iz + 1, seed), d = VHash(ix + 1, iz + 1, seed);
-            float u = Smooth01(fx), v = Smooth01(fz);
-            return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
-        }
-        static float FBM(float x, float z, int seed, int oct)
-        {
-            float s = 0f, amp = 0.5f, f = 1f, norm = 0f;
-            for (int i = 0; i < oct; i++) { s += amp * (VNoise(x * f, z * f, seed + i * 17) * 2f - 1f); norm += amp; amp *= 0.5f; f *= 2f; }
-            return s / norm;
-        }
-        static float Smooth01(float t) { t = Mathf.Clamp01(t); return t * t * (3f - 2f * t); }
     }
 }
