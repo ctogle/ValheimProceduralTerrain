@@ -1068,11 +1068,12 @@ namespace ProceduralTerrain
             return knownVanilla;
         }
 
+        internal static float _maxAvoidFade;   // widest avoidlocations fade in the config (set with the biome params)
         static List<(Vector2 pos, float extR)> NearbyLocs(int ox, int oz, int width, float s)
         {
             float zoneX = (ox + width * 0.5f) * s;
             float zoneZ = (oz + width * 0.5f) * s;
-            float searchR = width * s * 0.5f + 200f + LocFadeR;
+            float searchR = width * s * 0.5f + 200f + Mathf.Max(LocFadeR, _maxAvoidFade);
             var nearbyLocs = new List<(Vector2 pos, float extR)>();
             foreach (var loc in _locationPositions)
             {
@@ -1659,11 +1660,30 @@ namespace ProceduralTerrain
                 bool firstBlobViz = true;   // only the first surface_blobs mode clears the zone overlay; later ones append
                 SetupMark("runinit");
                 string? prevMode = null;
+                // avoidlocations: snapshot the field before a subscribed mode; after it, blend back by the location mask
+                int avoidMi = -1;
+                if (_avoidSnap == null || _avoidSnap.Length < cellCount * ch) _avoidSnap = new float[cellCount * ch];
+                void FinishAvoid()
+                {
+                    if (avoidMi < 0) return;
+                    var fade = _cb.bkModeParams![avoidMi][_pipeline[avoidMi].AvoidLocationsIdx];
+                    for (int cx4 = 0; cx4 < cw4; cx4++)
+                    for (int cz4 = 0; cz4 < cw4; cz4++)
+                    {
+                        int cell = cx4 * cw4 + cz4;
+                        if (fade[cell] <= 0f) continue;
+                        float wx = (ox - overlap + CellVoxel(cx4, cvXZ, bw)) * s, wz = (oz - overlap + CellVoxel(cz4, cvXZ, bw)) * s;
+                        if (AvoidBlend(_runSDF!, cell * ch, _avoidSnap!, cell * ch, ch, AvoidFactor(nearbyLocs, wx, wz, fade[cell]))) eikDirty = true;
+                    }
+                    avoidMi = -1;
+                    SetupMark("avoidlocations");
+                }
                 bool fullResSurf = cvXZ == 1 && cvY == 1 && Math.Max(_bakeCoarseXZ, 1) == 1 && Math.Max(_bakeCoarseY, 1) == 1;
                 foreach (var mode in pipeline)
                 {
                     _zoneSurf.on = false;
                     if (prevMode != null) SetupMark(prevMode);
+                    FinishAvoid();
                     prevMode = mode.Name;
                     int mi = mode.PipelineIndex;
                     if (mi < 0) continue;
@@ -1679,6 +1699,8 @@ namespace ProceduralTerrain
                         if (p0a != null) for (int pi = 0; pi < p0a.Length; pi++) if (p0a[pi] > 0f) { active = true; break; }
                         if (!active) continue;
                     }
+                    if (mode.AvoidLocationsIdx >= 0 && nearbyLocs.Count > 0 && _cb.bkModeParams![mi][mode.AvoidLocationsIdx].Any(v => v > 0f))
+                    { Array.Copy(_runSDF!, _avoidSnap!, cellCount * ch); avoidMi = mi; }
 
                     // SurfaceBlobs: SDF→SDF operator — union noise-modulated balls onto EVERY surface
                     // (floors + ceilings) via |D| − rEff, reading the running distance field in place.
@@ -2898,6 +2920,7 @@ namespace ProceduralTerrain
                     prevMode = null;
                 }
                 if (prevMode != null) SetupMark(prevMode);
+                FinishAvoid();
                 if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
                 { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
             }
@@ -3670,7 +3693,11 @@ namespace ProceduralTerrain
                     if (_blendMode == 1) BakeColumnSdfBlend(mode, ref _cb, in args, 1);
                     else                 mode.BakeColumn(ref _cb, in args);
                     int halfWin = Mathf.RoundToInt(_blendedProfs![0].composeSmoothY);
+                    float avoidFade = mode.AvoidLocationsIdx >= 0 ? _cb.bkModeParams![mi][mode.AvoidLocationsIdx][0] : 0f;
+                    if (avoidFade > 0f) { var snap = _composedAvoidSnap; if (snap == null || snap.Length < bh) _composedAvoidSnap = snap = new float[bh]; Array.Copy(run, snap, bh); }
                     ComposeCellColumn(mode.Blend, mode.BlendK * scale2, _cb.bkModeAux[mi][0], 0, run, 0, bh, 1, bh, extLoS, s, hCell, halfWin, scale2);
+                    if (avoidFade > 0f)
+                        AvoidBlend(run, 0, _composedAvoidSnap!, 0, bh, AvoidFactor(NearbyLocs(Mathf.FloorToInt(cellX / s), Mathf.FloorToInt(cellZ / s), 1, s), cellX, cellZ, avoidFade));
                     any = true;
                     _csModeN![mi]++; _csModeT![mi] += System.Diagnostics.Stopwatch.GetTimestamp() - _tm0;
                 }
@@ -3869,6 +3896,8 @@ namespace ProceduralTerrain
             return result;
         }
 
+        [ThreadStatic] static float[]? _avoidSnap;
+        [ThreadStatic] static float[]? _composedAvoidSnap;
         static void FillPhase1(float[] buf, int bw, int bh, int extLo, float s,
             int ox, int oz, int overlap, WorldGenerator? wg, int cw4,
             List<(Vector2 pos, float extR)> nearbyLocs, Voxheim.Core.HeightGrid? heightGrid = null)

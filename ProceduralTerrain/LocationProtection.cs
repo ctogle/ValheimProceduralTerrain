@@ -174,6 +174,29 @@ namespace ProceduralTerrain
             return Mathf.Clamp01((d - r) / LocFade(loc.extR));
         }
 
+        // avoidlocations: 1 away from every location, 0 inside its protected radius, fading over fadeM outside it.
+        // THE per-mode location mask: the carve and the composed surface both use it (via AvoidBlend).
+        internal static float AvoidFactor(List<(Vector2 pos, float extR)> locs, float worldX, float worldZ, float fadeM)
+        {
+            float m = 1f;
+            for (int i = 0; i < locs.Count; i++)
+            {
+                float dx = worldX - locs[i].pos.x, dz = worldZ - locs[i].pos.y;
+                float r = Mathf.Max(locs[i].extR, LocProtectR);
+                float f = Mathf.Clamp01((Mathf.Sqrt(dx * dx + dz * dz) - r) / fadeM);
+                if (f < m) m = f;
+            }
+            return m;
+        }
+
+        // Pull a running column back toward its value before the mode by the mask: inside a location the mode did nothing.
+        internal static bool AvoidBlend(float[] run, int baseIdx, float[] before, int beforeIdx, int n, float m)
+        {
+            if (m >= 1f) return false;
+            for (int i = 0; i < n; i++) run[baseIdx + i] = before[beforeIdx + i] + (run[baseIdx + i] - before[beforeIdx + i]) * m;
+            return true;
+        }
+
         static float LocDist((Vector2 pos, float extR) loc, float worldX, float worldZ)
         {
             float dx = worldX - loc.pos.x, dz = worldZ - loc.pos.y;

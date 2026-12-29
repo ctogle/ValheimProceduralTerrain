@@ -639,6 +639,14 @@ namespace ProceduralTerrain
                 // biomes only dilute amplitude, not frequency/vscale/etc.
                 newBiomeParams[biome2] = modeParams;
             }
+            float maxAvoid = 0f;
+            foreach (var mpb in newBiomeParams.Values)
+                for (int mi = 0; mi < mpb.Length && mi < _pipeline.Length; mi++)
+                {
+                    int ai = _pipeline[mi].AvoidLocationsIdx;
+                    if (mpb[mi] != null && ai >= 0 && ai < mpb[mi].Length) maxAvoid = Mathf.Max(maxAvoid, mpb[mi][ai]);
+                }
+            _maxAvoidFade = maxAvoid;
             _biomeParams = newBiomeParams;
 
             // Biomes whose assigned profile has at least one mode with a nonzero amplitude gate ([0] param).

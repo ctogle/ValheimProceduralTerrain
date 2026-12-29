@@ -63,6 +63,7 @@ namespace ProceduralTerrain
         public string Blend  = "min";   // min | max | smoothmax
         public bool LocationSurface = true;   // locationsurface: false → locations land on the surface as it stands BEFORE this mode (e.g. strata skylights)
         public float  BlendK = 2f;      // smoothmax join width
+        public virtual int AvoidLocationsIdx => -1;   // param index of avoidlocations (−1 = this mode can't subscribe)
 
         public virtual bool NeedsGradField => false;
         public virtual float GradBlurRadius => 128f;
@@ -172,14 +173,17 @@ namespace ProceduralTerrain
         {
             if (_names != null) return;
             var spec = ParamSpec;
-            _names = new string[spec.Length];
-            _defs  = new float[spec.Length];
+            // + the params EVERY mode shares, after its own
+            _names = new string[spec.Length + 1];
+            _defs  = new float[spec.Length + 1];
             for (int i = 0; i < spec.Length; i++) { _names[i] = spec[i].name; _defs[i] = spec[i].def; }
+            _names[spec.Length] = "avoidlocations"; _defs[spec.Length] = 0f;   // fade this mode out over this many m around locations (0 = off)
             Amplitude = _defs.Length > 0 ? _defs[0] : 0f;
         }
         public override int      ParamCount        { get { Ensure(); return _names!.Length; } }
         public override string[] ParamNames        { get { Ensure(); return _names!; } }
         public override float    GetDefaultParam(int i) { Ensure(); return i < _defs!.Length ? _defs[i] : 0f; }
+        public override int      AvoidLocationsIdx { get { Ensure(); return _names!.Length - 1; } }
 
         // Set a default param by config key (index 0 = amplitude mirrors the Amplitude field).
         public void SetParam(string key, float v)
