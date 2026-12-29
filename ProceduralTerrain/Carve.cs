@@ -683,7 +683,13 @@ namespace ProceduralTerrain
             return TryGetBakeZone(ox, oz, out e) && e != null && e.bw == width + 2 * _overlap;
         }
         // THE surface a location is placed on (and its groundwork pad levels to): composed, identical on every peer.
-        internal static float LocationSurfaceY(float x, float z, WorldGenerator? wg) => ComposedSurfaceHeight(x, z, wg);
+        // The surface locations land on: composed, stopped before the first mode with locationsurface=false.
+        internal static float LocationSurfaceY(float x, float z, WorldGenerator? wg) => ComposedSurfaceHeight(x, z, wg, LocationStage());
+        internal static int LocationStage()
+        {
+            foreach (var m in _pipeline) if (!m.LocationSurface && m.PipelineIndex >= 0) return m.PipelineIndex;
+            return int.MaxValue;
+        }
 
         // THE real top surface at (x,z): the bake's top crossing → this zone's live carve → the composed surface.
         // Location placement and the groundwork pads both read it, so a pad and its location always agree.
@@ -705,7 +711,23 @@ namespace ProceduralTerrain
         internal static (int yLo, int yHi) ComputeYBoundsPublic(int ox, int oz, int w, float s, WorldGenerator wg)
             => ComputeYBounds(ox, oz, w, s, wg);
 
+        // A zone's Y bounds, stored for good: a pure function of the zone (and cfg/world), two ints each. Every caller
+        // (the carve, the composed surface, veg, prefetch) reads the same stored answer.
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int, int, float), (int, int)> _yBoundsStore = new();
+        static object? _yBoundsFor;
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int, int, float), (int, int)> _zoneExtentStore = new();
+        static object? _zoneExtentFor;
         static (int yLo, int yHi) ComputeYBounds(int ox, int oz, int w, float s, WorldGenerator wg)
+        {
+            var owner = (_biomeParams, wg);
+            if (!Equals(_yBoundsFor, owner)) { _yBoundsStore.Clear(); _yBoundsFor = owner; }
+            var key = (ox, oz, w, s);
+            if (_yBoundsStore.TryGetValue(key, out var hit)) { _ybSplit = "stored"; return hit; }
+            var r = ComputeYBoundsCore(ox, oz, w, s, wg);
+            _yBoundsStore[key] = r;
+            return r;
+        }
+        static (int yLo, int yHi) ComputeYBoundsCore(int ox, int oz, int w, float s, WorldGenerator wg)
         {
             int overlap = _overlap;
             float minH = float.MaxValue, maxH = float.MinValue;
@@ -1674,7 +1696,7 @@ namespace ProceduralTerrain
                         if (fullResSurf)
                             _zoneSurf = new ZoneSurf { on = true, ox = ox, oz = oz, overlap = overlap, cw4 = cw4, ch = ch, bh = bh,
                                                        upTo = mi, s = s, extLoS = extLoS2, buf = _zoneSurf.buf };
-                        long sh0 = _surfHits, sr0 = _surfReused, sc0 = _surfComputed, st0 = _surfTicks;
+                        long sh0 = _surfHits, sr0 = _surfReused, sc0 = _surfComputed, st0 = _surfTicks; CsProfReset();
                         long tBlob0 = System.Diagnostics.Stopwatch.GetTimestamp();
                         float minR = _cb.bkModeParams![mi][2][cc];           // minradius (0 ⇒ fixed radius)
                         if (minR < 0f) minR = 0f; if (minR > maxR) minR = maxR;
@@ -2792,7 +2814,7 @@ namespace ProceduralTerrain
                             if (blobMs > 500.0 || System.Threading.Interlocked.Increment(ref _surfLogN) <= 20)
                                 Log.LogInfo($"[PT-surfnode] zone ({ox},{oz}) {mode.Name} cv={cvXZ}x{cvY} {blobMs:F0}ms: nodes computed={nc} " +
                                     $"({((_surfTicks - st0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / Math.Max(nc, 1)):F2}ms each) " +
-                                    $"reused(in-zone)={_surfReused - sr0} cached={_surfHits - sh0}");
+                                    $"reused(in-zone)={_surfReused - sr0} cached={_surfHits - sh0} | composed {CsProfReport()}");
                         }
                         Log.LogDebug($"[PT-blobs] centers={centers.Count} L={L:F0} rad=[{minR:F1},{maxR:F1}] stretchN={stretchN:F1} carve={carve} branches={branchEvents} branchprob={branchProb:F2} flow={flowSteer:F2} hub={hubSeek:F2} maxreach={maxChainReach:F0}m ridgeratio={ridgeRatio:F1} solidVoxels={dbgHit} curv=[{curvMin:F3},{curvMax:F3}] shafts={shaftStamps.Count}");
                         if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
@@ -3502,14 +3524,26 @@ namespace ProceduralTerrain
             int cx4 = Mathf.Clamp(Mathf.RoundToInt((wx / s - (ox - overlap)) / cellVox), 0, cw4 - 1);
             int cz4 = Mathf.Clamp(Mathf.RoundToInt((wz / s - (oz - overlap)) / cellVox), 0, cw4 - 1);
             cellX = (ox - overlap + CellVoxel(cx4, cellVox, bw)) * s; cellZ = (oz - overlap + CellVoxel(cz4, cellVox, bw)) * s;
+            long _zt0 = System.Diagnostics.Stopwatch.GetTimestamp(); long _zbm0 = _zbMisses;
             var zb = GetZoneBlendWeights(cw4, ox, oz, overlap, s, wg);
+            if (_zbMisses != _zbm0) { _csZbMiss++; _csZbT += System.Diagnostics.Stopwatch.GetTimestamp() - _zt0; }
             if (!knownVanilla)
             {
-                if (!zb.extentSet)   // zone-wide margins need the whole zone's blended profiles, once per stored zone
+                if (!zb.extentSet)   // zone-wide margins need the whole zone's blended profiles: computed once per zone, stored for good
                 {
-                    ApplyZoneBlend(zb);
-                    var (yLo, yHi) = ComputeYBounds(ox, oz, ZoneWidthVox, s, wg);
-                    ZoneExtent(yLo, yHi, cw4, s, false, out zb.extLo, out zb.extHi);
+                    var ekey = (ox, oz, cw4, s);
+                    var eowner = (_biomeParams, wg);
+                    if (!Equals(_zoneExtentFor, eowner)) { _zoneExtentStore.Clear(); _zoneExtentFor = eowner; }
+                    if (!_zoneExtentStore.TryGetValue(ekey, out var ext))
+                    {
+                        long _yt0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        ApplyZoneBlend(zb);
+                        var (yLo, yHi) = ComputeYBounds(ox, oz, ZoneWidthVox, s, wg);
+                        ZoneExtent(yLo, yHi, cw4, s, false, out ext.Item1, out ext.Item2);
+                        _zoneExtentStore[ekey] = ext;
+                        _csYb++; _csYbT += System.Diagnostics.Stopwatch.GetTimestamp() - _yt0;
+                    }
+                    zb.extLo = ext.Item1; zb.extHi = ext.Item2;
                     zb.extentSet = true;
                 }
                 extLo = zb.extLo; extHi = zb.extHi;
@@ -3553,15 +3587,16 @@ namespace ProceduralTerrain
 
         static int _composedNoNoiseLogs;
         // Per-thread cost split of ComposedSurfaceHeight (diagnostics; read + reset by CsProfReport).
-        [ThreadStatic] static long _csCalls, _csVanilla, _csBlendT, _csTailT, _csTotT;
+        [ThreadStatic] static long _csCalls, _csVanilla, _csBlendT, _csTailT, _csTotT, _csZbMiss, _csZbT, _csYb, _csYbT;
+        [ThreadStatic] internal static long _zbMisses;
         [ThreadStatic] static long[]? _csModeT;
         [ThreadStatic] static int[]? _csModeN;
-        internal static void CsProfReset() { _csCalls = _csVanilla = _csBlendT = _csTailT = _csTotT = 0; _csModeT = null; _csModeN = null; }
+        internal static void CsProfReset() { _csCalls = _csVanilla = _csBlendT = _csTailT = _csTotT = _csZbMiss = _csZbT = _csYb = _csYbT = 0; _csModeT = null; _csModeN = null; }
         internal static string CsProfReport()
         {
             double f = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             var sb = new System.Text.StringBuilder();
-            sb.Append($"calls={_csCalls} knownVanilla={_csVanilla} total={_csTotT * f:F0}ms blend(point+zone weights)={_csBlendT * f:F0}ms surface={_csTailT * f:F0}ms modes=[");
+            sb.Append($"calls={_csCalls} knownVanilla={_csVanilla} total={_csTotT * f:F0}ms blend(point+zone weights)={_csBlendT * f:F0}ms [zoneWeights computed={_csZbMiss} {_csZbT * f:F0}ms, zoneExtent computed={_csYb} {_csYbT * f:F0}ms] surface={_csTailT * f:F0}ms modes=[");
             if (_csModeT != null)
                 for (int i = 0; i < _csModeT.Length; i++)
                     if (_csModeN![i] > 0) sb.Append($" {i}:{(_pipeline.Length > i ? _pipeline[i].GetType().Name : "?")} n={_csModeN[i]} {_csModeT[i] * f:F0}ms");
@@ -4271,6 +4306,7 @@ namespace ProceduralTerrain
         static int _diag;
         static void Postfix(ref Vector3 p, ref Vector3 normal)
         {
+            if (Plugin.CampGround(ref p, ref normal)) return;               // fuling camp buildings: the location surface
             if (!Plugin._inVegPlacement) return;                             // only instrument/act during veg placement
             bool diag = _diag < 60;
             // Vanilla-height biomes (e.g. Mistlands, light-touch): leave vanilla's heightmap point untouched so base
@@ -4362,6 +4398,11 @@ namespace ProceduralTerrain
             pos.y = PlacementY(location?.m_prefabName, pos, wg, out float bury);
             const string src = "composed";
             Plugin.Log.LogInfo($"[PT-locplace] {location?.m_prefabName} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} src={src}{(bury > 0f ? $" bury={bury:F1}" : "")}");
+        }
+
+        static void Postfix(ZoneSystem.ZoneLocation location, Vector3 pos, ZoneSystem.SpawnMode mode, List<GameObject> spawnedGhostObjects)
+        {
+            try { LocWatch.AfterSpawn(location, pos, mode, spawnedGhostObjects); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-locwatch] {e.Message}"); }
         }
     }
 

@@ -45,7 +45,7 @@ namespace ProceduralTerrain
         // GENERATION it is NOT here — it stays in biomes.cfg (the rule).
         internal static readonly HashSet<string> _clientKeys = new(StringComparer.OrdinalIgnoreCase)
         {
-            "rollingbake", "rollinghud", "gctimeslicems", "loginbakehold", "loginbakeradius", "rollingthreads", "rollingradius", "rollingmovestep", "rollingflushzones",
+            "rollingbake", "rollinghud", "gctimeslicems", "loginbakehold", "rollingthreads", "rollingradius", "rollingmovestep", "rollingflushzones",
             "rollingflushseconds", "rollingfill", "rollingfillradius", "bakeautodownload", "prefetch", "prefetchradius", "prefetchthreads",
             "coarsexz", "coarsey", "debugviz", "debugvizocclude", "vegviz", "vegvizradius", "vizmode",
             "hidelodmeshes", "hidemist", "lodunderground", "bakeradius", "compressbake", "bakevanilla", "bakeformat",
@@ -91,6 +91,7 @@ namespace ProceduralTerrain
                 {
                     if (k == "type") continue;
                     if (k == "blend")   { nd.Blend = v.Trim().ToLowerInvariant(); continue; }
+                    if (k == "locationsurface") { var t = v.Trim().ToLowerInvariant(); nd.LocationSurface = !(t == "false" || t == "0" || t == "no"); continue; }
                     if (k == "blend_k") { if (float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float bk)) nd.BlendK = bk; continue; }
                     if (float.TryParse(v, System.Globalization.NumberStyles.Float, inv, out float fv))
                         nd.SetParam(k, fv);
@@ -442,8 +443,6 @@ namespace ProceduralTerrain
                             GcWatch.SliceMs = Mathf.Clamp(gts, 0f, 20f);
                         if (k == "loginbakehold")
                             LoginBakeHold.Enabled = (v == "1" || v == "true");
-                        if (k == "loginbakeradius" && int.TryParse(v, out int lbr))
-                            LoginBakeHold.Radius = Mathf.Clamp(lbr, 0, 4);
                         if (k == "rollinghud")
                             RollingBake.ShowHud = (v == "1" || v == "true");
                         if (k == "rollingthreads" && int.TryParse(v, out int rth))
@@ -976,6 +975,7 @@ namespace ProceduralTerrain
             if (!Equals(_zoneBlendFor, owner)) { _zoneBlendStore.Clear(); while (_zoneBlendOrder.TryDequeue(out _)) { } _zoneBlendFor = owner; }
             var key = (ox, oz, cw4, CellVox, overlap, s);
             if (_zoneBlendStore.TryGetValue(key, out var zb)) return zb;
+            _zbMisses++;
             zb = ComputeZoneBlendWeights(cw4, ox, oz, overlap, s, wg);
             if (_zoneBlendStore.TryAdd(key, zb))
             {

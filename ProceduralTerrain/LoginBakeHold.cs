@@ -8,7 +8,7 @@ namespace ProceduralTerrain
     // waits until then. Without it the arrival zone is carved live on the main thread when Voxheim activates it
     // (measured: 16s login freezes; a 56s login and a 67s teleport carve that timed out the connection). The wait is
     // on Valheim's own loading screen with the main thread running, so the connection stays up however long it takes.
-    // One mechanism (BakeHold) serves both arrivals; client.cfg loginbakehold / loginbakeradius switch and size it.
+    // One mechanism (BakeHold) serves both arrivals; client.cfg loginbakehold switches it; the radius is Voxheim's VoxelizationRadius.
     internal sealed class BakeHold
     {
         readonly string _tag; readonly float _timeoutSec;
@@ -74,7 +74,19 @@ namespace ProceduralTerrain
     internal static class LoginBakeHold
     {
         internal static bool  Enabled    = false;   // client.cfg loginbakehold (also switches the teleport arrival hold)
-        internal static int   Radius     = 1;       // client.cfg loginbakeradius (zones, Chebyshev): 1 = 3x3
+        // Hold radius = Voxheim's own skin radius (zones, Chebyshev): every zone it will load full-res must be baked,
+        // or the unbaked ring gets carved live on the main thread after release (the 59 s teleport disconnect).
+        // Read from Voxheim, never configured separately here.
+        static System.Reflection.FieldInfo? _vrField;
+        internal static int Radius
+        {
+            get
+            {
+                _vrField ??= HarmonyLib.AccessTools.Field(HarmonyLib.AccessTools.TypeByName("Voxheim.Plugin"), "VoxelizationRadius");
+                try { if (_vrField != null) return UnityEngine.Mathf.Max(0, (int)_vrField.GetValue(null)); } catch { }
+                return 2;   // Voxheim's default (5x5) if the field can't be read
+            }
+        }
         static readonly BakeHold _hold = new("loginhold", 180f);   // never lock the player out
 
         // True while zone (ox,oz) must not spawn yet. Main thread (SpawnZone prefix). Covers the teleport hold too.

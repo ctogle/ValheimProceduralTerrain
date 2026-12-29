@@ -24,13 +24,14 @@ namespace ProceduralTerrain
             ("coveragefreq",  0.0016f), // 11 sand-sea patch frequency (low = big patches)
             ("coveragethresh",0.05f),   // 12 coverage threshold (higher = less dune-covered)
             ("reliefclear",   8f),      // 13 fade dunes where EARLIER modes already displaced the surface > this (m); 0 = ignore
+            ("duneshelf",     0f),      // 14 lift the whole sand sea by this (m) under its coverage → shallow sea floor rises, the coast spreads
         };
         protected override (string name, float def)[] ParamSpec => _spec;
 
         public override float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P)
         {
             float weight = P[1], duneH = P[2], freq = P[3], warpA = P[4], warpF = P[5], k = P[6], pinch = Mathf.Max(0.05f, P[7]),
-                  rotDeg = P[8], smaxS = Mathf.Max(0.5f, P[9]), windDeg = P[10], covFreq = P[11], covThresh = P[12], reliefClear = P[13];
+                  rotDeg = P[8], smaxS = Mathf.Max(0.5f, P[9]), windDeg = P[10], covFreq = P[11], covThresh = P[12], reliefClear = P[13], shelf = P.Length > 14 ? P[14] : 0f;
 
             // LARGE-PATCH coverage: big sand seas, bare ground between
             float cov = FBM(wx * covFreq, wz * covFreq, 7777, 4);
@@ -45,7 +46,7 @@ namespace ProceduralTerrain
             if (clear <= 0.001f) return baseH;
 
             float hd = DuneField(wx, wz, windDeg, freq, warpA, warpF, k, pinch, rotDeg, smaxS);
-            return baseH + duneH * hd * covMask * clear * Mathf.Clamp01(weight);
+            return baseH + (shelf + duneH * hd) * covMask * clear * Mathf.Clamp01(weight);
         }
 
         static float DuneField(float wx, float wz, float windDeg, float freq, float warpA, float warpF, float k, float pinch, float rotDeg, float smaxS)

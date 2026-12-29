@@ -26,6 +26,16 @@ namespace ProceduralTerrain
                              smooth = m.m_smooth, levelR = m.m_levelRadius, smoothR = m.m_smoothRadius, power = m.m_smoothPower };
             return true;
         }
+
+        // Voxheim's tracked modifier (authority rebuilds hand PT these, already in vanilla order).
+        public static bool TryFrom(Voxheim.Core.ModifierDescriptor m, out PadMod p)
+        {
+            p = default;
+            if (m == null || m.PlayerModification || !(m.Level || m.Smooth)) return false;
+            p = new PadMod { x = m.X, z = m.Z, y = m.Y + m.LevelOffset, level = m.Level, square = m.Square,
+                             smooth = m.Smooth, levelR = m.LevelRadius, smoothR = m.SmoothRadius, power = m.SmoothPower };
+            return true;
+        }
     }
 
     public partial class Plugin
@@ -60,42 +70,98 @@ namespace ProceduralTerrain
             return h;
         }
 
-        // The modifiers vanilla applied to each heightmap, in its order, captured on the main thread while vanilla runs
-        // ApplyModifiers (the same set context.Heights was built from), readable from Voxheim's worker threads.
+        // Each zone's location modifiers as Voxheim's own gatherer sees them (AuthorityHeadlessExtractor.TryCapture, the
+        // list the server hands PT on authority rebuilds), captured on the main thread when vanilla builds the zone's
+        // heightmap, readable from Voxheim's worker threads. One source on every peer.
         internal static class PadModRegistry
         {
             static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), PadMod[]> _map = new();
-            static List<PadMod>? _cur;
             static System.Reflection.FieldInfo? _lod;
+            static System.Reflection.MethodInfo? _capture; static bool _looked, _warned;
+            static int _n; static double _sum, _max;
+            [System.ThreadStatic] static bool _inCap;
+            static double _tHm, _tFind, _tLoc, _sHm, _sFind, _sLoc; static long _pt;
+            static void T0() { if (_inCap) _pt = System.Diagnostics.Stopwatch.GetTimestamp(); }
+            static double Dt() => (System.Diagnostics.Stopwatch.GetTimestamp() - _pt) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+            static void HmPost() { if (_inCap) _tHm += Dt(); }
+            static void FindPost() { if (_inCap) _tFind += Dt(); }
+            static void LocPost() { if (_inCap) _tLoc += Dt(); }
+            static bool _probed;
+            static void Probe()
+            {
+                if (_probed) return; _probed = true;
+                var h = new Harmony("pt.padcap.probe");
+                void P(System.Reflection.MethodBase? m, string post)
+                {
+                    if (m == null) { Log.LogWarning($"[PT-padcap] probe target missing for {post}"); return; }
+                    h.Patch(m, prefix: new HarmonyMethod(typeof(PadModRegistry), nameof(T0)), postfix: new HarmonyMethod(typeof(PadModRegistry), post));
+                }
+                P(AccessTools.Method(typeof(HeightmapBuilder), "Build", new[] { typeof(HeightmapBuilder.HMBuildData) }), nameof(HmPost));
+                P(AccessTools.Method(typeof(ZDOMan), "FindSectorObjects", new[] { typeof(Vector2s), typeof(SimulationDistance), typeof(List<ZDO>), typeof(List<ZDO>) }), nameof(FindPost));
+                P(AccessTools.Method(AccessTools.TypeByName("Voxheim.Unity.AuthorityHeadlessExtractor"), "TryInspectLocation"), nameof(LocPost));
+            }
             static (int, int) Key(float x, float z) => (Mathf.RoundToInt(x), Mathf.RoundToInt(z));
 
             internal static bool TryGet(float centerX, float centerZ, out PadMod[] mods)
                 => _map.TryGetValue(Key(centerX, centerZ), out mods!) && mods.Length > 0;
             internal static void Forget(Vector3 center) => _map.TryRemove(Key(center.x, center.z), out _);
+            internal static bool Has(float centerX, float centerZ) => _map.ContainsKey(Key(centerX, centerZ));
+
+            internal static PadMod[] From(IEnumerable<Voxheim.Core.ModifierDescriptor> ds)
+            {
+                var l = new List<PadMod>();
+                foreach (var d in ds) if (PadMod.TryFrom(d, out var p)) l.Add(p);
+                return l.ToArray();
+            }
+
+            static bool Capture(Vector3 zonePos, int width, float scale, out PadMod[] mods)
+            {
+                mods = System.Array.Empty<PadMod>();
+                if (!_looked)
+                {
+                    _looked = true;
+                    _capture = AccessTools.Method(AccessTools.TypeByName("Voxheim.Unity.AuthorityHeadlessExtractor"), "TryCapture");
+                }
+                if (_capture == null)
+                {
+                    if (!_warned) { _warned = true; Log.LogError("[PT-padreg] Voxheim AuthorityHeadlessExtractor.TryCapture not found: location groundwork will NOT be applied"); }
+                    return false;
+                }
+                var z = ZoneSystem.GetZone(zonePos);
+                object?[] args = { new Voxheim.Core.ZoneKey(z.x, z.y), null, width, scale, null, null };
+                if (!(bool)_capture.Invoke(null, args))
+                {
+                    Log.LogWarning($"[PT-padreg] zone ({z.x},{z.y}) capture failed: {args[5]}");
+                    return false;
+                }
+                mods = From(((Voxheim.Core.HeadlessZoneInput)args[4]!).Modifiers);
+                return true;
+            }
 
             [HarmonyPatch(typeof(Heightmap), "ApplyModifiers")]
             static class ApplyModifiersPatch
             {
-                static void Prefix(Heightmap __instance)
-                {
-                    _lod ??= AccessTools.Field(typeof(Heightmap), "m_isDistantLod");
-                    _cur = (_lod != null && (bool)_lod.GetValue(__instance)) ? null : new List<PadMod>();
-                }
                 static void Postfix(Heightmap __instance)
                 {
-                    if (_cur == null) return;
+                    _lod ??= AccessTools.Field(typeof(Heightmap), "m_isDistantLod");
+                    if (_lod != null && (bool)_lod.GetValue(__instance)) return;
                     var p = __instance.transform.position;
-                    _map[Key(p.x, p.z)] = _cur.ToArray();
-                    _cur = null;
-                }
-            }
-
-            [HarmonyPatch(typeof(Heightmap), "ApplyModifier")]
-            static class ApplyModifierPatch
-            {
-                static void Prefix(TerrainModifier modifier)
-                {
-                    if (_cur != null && PadMod.TryFrom(modifier, out var p)) _cur.Add(p);
+                    Probe();
+                    _tHm = _tFind = _tLoc = 0;
+                    long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+                    _inCap = true;
+                    bool ok; PadMod[] mods;
+                    try { ok = Capture(p, __instance.m_width, __instance.m_scale, out mods); } finally { _inCap = false; }
+                    double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    _n++; _sum += ms; if (ms > _max) _max = ms;
+                    _sHm += _tHm; _sFind += _tFind; _sLoc += _tLoc;
+                    if (ms > 20) Log.LogInfo($"[PT-padcap] slow capture ({p.x:F0},{p.z:F0}) {ms:F1}ms heightmap={_tHm:F1} find={_tFind:F1} locations={_tLoc:F1} other={ms - _tHm - _tFind - _tLoc:F1}");
+                    if (_n % 50 == 0) Log.LogInfo($"[PT-padcap] {_n} captures avg={_sum / _n:F1}ms max={_max:F1}ms | avg heightmap={_sHm / _n:F1} find={_sFind / _n:F1} locations={_sLoc / _n:F1}");
+                    if (!ok) return;
+                    var k = Key(p.x, p.z);
+                    int was = _map.TryGetValue(k, out var prev) ? prev.Length : -1;
+                    _map[k] = mods;
+                    if (was != mods.Length) Log.LogInfo($"[PT-padreg] heightmap ({p.x:F0},{p.z:F0}) pad modifiers {(was < 0 ? "new" : was.ToString())} → {mods.Length}");
                 }
             }
         }
@@ -107,10 +173,12 @@ namespace ProceduralTerrain
         static class SnapToGroundPatch
         {
             static readonly List<PadMod> _mods = new();
-            static bool Prefix(SnapToGround __instance)
+            static bool Prefix(SnapToGround __instance) => !SnapOne(__instance);
+            // the one snap: true when it placed the piece (false → leave it to vanilla)
+            internal static bool SnapOne(SnapToGround __instance)
             {
                 var wg = WorldGenerator.instance;
-                if (!_conformLocations || wg == null || ZoneSystem.instance == null) return true;
+                if (!_conformLocations || wg == null || ZoneSystem.instance == null) return false;
                 var t = __instance.transform;
                 Vector3 pos = t.position;
                 _mods.Clear();
@@ -129,9 +197,28 @@ namespace ProceduralTerrain
                 if (nv != null && nv.IsOwner()) nv.GetZDO().SetPosition(pos);
                 if (System.Threading.Interlocked.Increment(ref _snapLogs) <= 200)
                     Log.LogInfo($"[PT-snap] {__instance.name} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} vanillaRay={was:F1} mods={_mods.Count}");
-                return false;
+                return true;
             }
             static int _snapLogs;
+        }
+
+        // SnappAll (what SpawnLocation calls): Snap() is tiny and the runtime may inline it there, skipping the patch
+        // above (measured: a dedicated server logged no [PT-snap] and left camp pieces at vanilla height). Same body
+        // as vanilla, each piece through SnapOne.
+        [HarmonyPatch(typeof(SnapToGround), nameof(SnapToGround.SnappAll))]
+        static class SnappAllPatch
+        {
+            static readonly AccessTools.FieldRef<List<SnapToGround>> _all = AccessTools.StaticFieldRefAccess<List<SnapToGround>>(AccessTools.Field(typeof(SnapToGround), "m_allSnappers"));
+            static readonly AccessTools.FieldRef<SnapToGround, bool> _inList = AccessTools.FieldRefAccess<SnapToGround, bool>("m_inList");
+            static bool Prefix()
+            {
+                var all = _all();
+                if (all.Count == 0) return false;
+                Heightmap.ForceGenerateAll();
+                foreach (var s in all) { if (!SnapToGroundPatch.SnapOne(s)) s.Snap(); _inList(s) = false; }
+                all.Clear();
+                return false;
+            }
         }
     }
 

@@ -295,7 +295,12 @@ namespace ProceduralTerrain
             if (Plugin._applyGroundwork)
             {
                 long _tgw0 = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (conformPad) Plugin.PadModRegistry.TryGet(context.CenterX, context.CenterZ, out padMods);
+                if (conformPad && context.HeadlessBaseline != null)
+                {   // authority rebuild: Voxheim hands its gathered list directly (same gatherer as PadModRegistry)
+                    padMods = Plugin.PadModRegistry.From(context.HeadlessBaseline.Input.Modifiers);
+                    if (padMods.Length == 0) padMods = null;
+                }
+                else if (conformPad) Plugin.PadModRegistry.TryGet(context.CenterX, context.CenterZ, out padMods);
                 else
                 {
                     gwGrid = BuildGroundworkedHeights(context, out int nmods, out vanGrid);
@@ -361,6 +366,10 @@ namespace ProceduralTerrain
             }
             double setMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tSet0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             if (gwGrid != null) Plugin.Log.LogDebug($"[PT-conform] zone ({ox},{oz}) groundwork overlay: override columns={ovCols}");
+            // Diagnostic (groundwork lost after a building's terrain edit): every serve of a zone that has pads, and
+            // every authority (headless) serve: which path, how many pad modifiers, how many columns they overrode.
+            if (padMods != null || context.HeadlessBaseline != null || (conformPad && Plugin.PadModRegistry.Has(context.CenterX, context.CenterZ)))
+                Plugin.Log.LogInfo($"[PT-gwserve] zone ({ox},{oz}) centre=({context.CenterX:F1},{context.CenterZ:F1}) path={(context.HeadlessBaseline != null ? "authority" : "client")} cached={haveCache} main={System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId} padMods={(padMods != null ? padMods.Length.ToString() : "none")} overrideCols={ovCols}");
             if (setMs > 2.0) Plugin.Log.LogDebug($"[PT-load] Field.Set zone ({ox},{oz}) = {setMs:F2}ms set={setCount} ({width}x{width}x{c.bh})");
             int d0 = GC.CollectionCount(0) - _gc0, d1 = GC.CollectionCount(1) - _gc1, d2 = GC.CollectionCount(2) - _gc2;
             if (d0 > 0 || d1 > 0 || d2 > 0)

@@ -61,6 +61,7 @@ namespace ProceduralTerrain
         public float  Amplitude;
         public int    PipelineIndex = -1;
         public string Blend  = "min";   // min | max | smoothmax
+        public bool LocationSurface = true;   // locationsurface: false → locations land on the surface as it stands BEFORE this mode (e.g. strata skylights)
         public float  BlendK = 2f;      // smoothmax join width
 
         public virtual bool NeedsGradField => false;
@@ -3072,7 +3073,7 @@ namespace ProceduralTerrain
 
         void Update()
         {
-            DrainMainQueue(); CorridorSyncTick();   // corridor data: server sends to waiting peers / client wait timeout
+            DrainMainQueue(); CorridorSyncTick(); LocWatch.Tick();   // corridor data: server sends to waiting peers / client wait timeout
             // ── FarLands: register our far-terrain height delta once the bake is loaded (self-guards; cheap no-op after) ──
             if (FarLandsBridge.IsPresent && (_bakeData != null || _bakeIndex != null))
                 FarLandsBridge.TryRegister();
