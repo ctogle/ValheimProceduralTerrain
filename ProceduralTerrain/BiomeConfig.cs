@@ -648,6 +648,7 @@ namespace ProceduralTerrain
                 }
             _maxAvoidFade = maxAvoid;
             _biomeParams = newBiomeParams;
+            OceanIslandBiomePatch.ClearCache();   // island repaint depends on the caldera params
 
             // Biomes whose assigned profile has at least one mode with a nonzero amplitude gate ([0] param).
             // A zone touching none of these (center+corners, blend-radius expanded) is pure vanilla and can
@@ -991,6 +992,17 @@ namespace ProceduralTerrain
             return zb;
         }
 
+        // Carve cell (cx4,cz4) → the 4 biome-grid nodes around it + bilinear fractions. Node p's samples cover voxels
+        // [(p−pad)·bCell, +bCell) from ox−overlap, so its centre is at (p−pad+0.5)·bCell.
+        static void GridLerp(int cx4, int cz4, int cellVox, int bCell, int pad, int pcw,
+            out int g00, out int g10, out int g01, out int g11, out float fx, out float fz)
+        {
+            float px = (cx4 * cellVox) / (float)bCell - 0.5f + pad, pz = (cz4 * cellVox) / (float)bCell - 0.5f + pad;
+            int x0 = Mathf.Clamp(Mathf.FloorToInt(px), 0, pcw - 2), z0 = Mathf.Clamp(Mathf.FloorToInt(pz), 0, pcw - 2);
+            fx = Mathf.Clamp01(px - x0); fz = Mathf.Clamp01(pz - z0);
+            g00 = x0 * pcw + z0; g10 = (x0 + 1) * pcw + z0; g01 = x0 * pcw + z0 + 1; g11 = (x0 + 1) * pcw + z0 + 1;
+        }
+
         static ZoneBlendWeights ComputeZoneBlendWeights(int cw4, int ox, int oz, int overlap, float s, WorldGenerator wg)
         {
             int   cellVox    = CellVox;
@@ -1060,10 +1072,10 @@ namespace ProceduralTerrain
                     for (int cx4 = 0; cx4 < cw4; cx4++)
                     for (int cz4 = 0; cz4 < cw4; cz4++)
                     {
-                        int obx = (int)((cx4 * cellVox) / (float)bCell + 0.5f) + pad; if (obx >= pcw) obx = pcw - 1;
-                        int obz = (int)((cz4 * cellVox) / (float)bCell + 0.5f) + pad; if (obz >= pcw) obz = pcw - 1;
-                        int dc = _biomeDist![obx * pcw + obz];
-                        oceanDist[cx4 * cw4 + cz4] = dc >= int.MaxValue ? 1e9f : dc * coarseStep;
+                        // bilinear between the 4 m biome-grid nodes (nearest-node stepped coastW in 4 m blocks)
+                        GridLerp(cx4, cz4, cellVox, bCell, pad, pcw, out int g00, out int g10, out int g01, out int g11, out float fx, out float fz);
+                        float D(int g) { int dc = _biomeDist![g]; return dc >= int.MaxValue ? _coastFade : Mathf.Min(dc * coarseStep, _coastFade); }
+                        oceanDist[cx4 * cw4 + cz4] = Plugin.Bilerp(D(g00), D(g10), D(g01), D(g11), fx, fz);
                     }
 
                 // At distance 0, scale by fractional membership so a cell that is 50% BF
@@ -1071,19 +1083,21 @@ namespace ProceduralTerrain
                 for (int cx4 = 0; cx4 < cw4; cx4++)
                 for (int cz4 = 0; cz4 < cw4; cz4++)
                 {
-                    // Nearest-neighbor map this carve cell to the (coarser) biome grid. Identity when
-                    // bCell == cellVox: (cx4*cellVox)/bCell == cx4 → bpx == cx4+pad, as before.
-                    int bpx = (int)((cx4 * cellVox) / (float)bCell + 0.5f) + pad;
-                    int bpz = (int)((cz4 * cellVox) / (float)bCell + 0.5f) + pad;
-                    if (bpx >= pcw) bpx = pcw - 1;
-                    if (bpz >= pcw) bpz = pcw - 1;
-                    int pIdx = bpx * pcw + bpz;
-                    int distCells = _biomeDist![pIdx];
-                    if (distCells > maxHops) continue;
-                    float t = distCells * coarseStep / _biomeBlendRadius;
-                    float w = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
-                    if (w <= 0f) continue;
-                    if (distCells == 0) w *= _biomeFrac![pIdx * MaxBiomeSlots + slot];
+                    // Bilinear between the 4 neighbouring (coarser) biome-grid nodes: nearest-node mapping made the
+                    // weights — and every blended mode amplitude — step in 4 m blocks (visible terraces where a mode is
+                    // present on one side only, e.g. raised ocean-caldera land beside Black Forest).
+                    GridLerp(cx4, cz4, cellVox, bCell, pad, pcw, out int g00, out int g10, out int g01, out int g11, out float fx, out float fz);
+                    float NodeW(int g)
+                    {
+                        int distCells = _biomeDist![g];
+                        if (distCells > maxHops) return 0f;
+                        float t = distCells * coarseStep / _biomeBlendRadius;
+                        float nw = _biomeBlendSmooth ? 1f - t * t * (3f - 2f * t) : 1f - t;
+                        if (nw <= 0f) return 0f;
+                        if (distCells == 0) nw *= _biomeFrac![g * MaxBiomeSlots + slot];
+                        return nw;
+                    }
+                    float w = Plugin.Bilerp(NodeW(g00), NodeW(g10), NodeW(g01), NodeW(g11), fx, fz);
                     if (w <= 0f) continue;
                     int idx = cx4 * cw4 + cz4, k = cellN[idx]++;
                     cellBiome[idx * nSlots + k] = biomeInt; cellW[idx * nSlots + k] = w;

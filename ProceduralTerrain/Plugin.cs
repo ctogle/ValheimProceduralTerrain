@@ -2226,7 +2226,43 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] lightfield: {e}"); }
             });
-            new Terminal.ConsoleCommand("pt_caldera", "pt_caldera [spacing] [radmax] [radmin] [wiggle] — overlay the ACTUAL nearest seeded AshLands caldera (the real SitesNear site + its real PolylinesNear loop the carve stamps teeth along): red centre line, the green loop polyline, and the per-step tooth centres. Also reports the loop's height vs sea level. Defaults match the caldera_rim profile 1500/200/100/0.12. pt_viz_clear wipes.", args =>
+            new Terminal.ConsoleCommand("pt_rendercount", "pt_rendercount [radius] — renderers within radius (default 64) of you, grouped by prefab: count, visible, triangles, networked. Top 12 by triangles + totals. One-shot, for cost questions (e.g. how much of the plains is ivy).", args =>
+            {
+                try
+                {
+                    var player = Player.m_localPlayer; if (player == null) { Console.instance?.Print("[PT] rendercount: no player."); return; }
+                    float radius = 64f; if (args.Length >= 2 && float.TryParse(args[1], out float r)) radius = r;
+                    Vector3 c = player.transform.position; float r2 = radius * radius;
+                    var groups = new Dictionary<string, (int n, int vis, long tris, int net)>();
+                    int totN = 0, totVis = 0; long totTris = 0;
+                    foreach (var rend in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
+                    {
+                        if (!rend.enabled || (rend.transform.position - c).sqrMagnitude > r2) continue;
+                        long tris = 0;
+                        if (rend is MeshRenderer) { var mf = rend.GetComponent<MeshFilter>(); var m = mf != null ? mf.sharedMesh : null; if (m != null) for (int si = 0; si < m.subMeshCount; si++) tris += (long)m.GetIndexCount(si) / 3; }
+                        else if (rend is SkinnedMeshRenderer smr && smr.sharedMesh != null) for (int si = 0; si < smr.sharedMesh.subMeshCount; si++) tris += (long)smr.sharedMesh.GetIndexCount(si) / 3;
+                        var root = rend.transform.root.gameObject;
+                        string key = Utils.GetPrefabName(root);
+                        groups.TryGetValue(key, out var g);
+                        g.n++; if (rend.isVisible) g.vis++; g.tris += tris; if (root.GetComponent<ZNetView>() != null) g.net++;
+                        groups[key] = g;
+                        totN++; if (rend.isVisible) totVis++; totTris += tris;
+                    }
+                    var sorted = new List<KeyValuePair<string, (int n, int vis, long tris, int net)>>(groups);
+                    sorted.Sort((a, b) => b.Value.tris.CompareTo(a.Value.tris));
+                    var sb = new System.Text.StringBuilder($"[PT-rendercount] radius {radius:F0} m: {totN} renderers ({totVis} visible), {totTris / 1000}k tris, {groups.Count} prefabs");
+                    for (int i = 0; i < Math.Min(12, sorted.Count); i++)
+                    {
+                        var (n, vis, tris, net) = sorted[i].Value;
+                        sb.Append($"\n  {sorted[i].Key}: {n} renderers ({vis} visible, {net} networked), {tris / 1000}k tris ({100.0 * tris / Math.Max(totTris, 1):F0}%)");
+                    }
+                    if (groups.TryGetValue("vines", out var v) && sorted.FindIndex(p => p.Key == "vines") >= 12)
+                        sb.Append($"\n  vines: {v.n} renderers ({v.vis} visible, {v.net} networked), {v.tris / 1000}k tris ({100.0 * v.tris / Math.Max(totTris, 1):F0}%)");
+                    Log.LogInfo(sb.ToString()); Console.instance?.Print(sb.ToString());
+                }
+                catch (Exception e) { Log.LogError($"[PT] rendercount: {e}"); }
+            });
+            new Terminal.ConsoleCommand("pt_caldera","pt_caldera [spacing] [radmax] [radmin] [wiggle] — overlay the ACTUAL nearest seeded AshLands caldera (the real SitesNear site + its real PolylinesNear loop the carve stamps teeth along): red centre line, the green loop polyline, and the per-step tooth centres. Also reports the loop's height vs sea level. Defaults match the caldera_rim profile 1500/200/100/0.12. pt_viz_clear wipes.", args =>
             {
                 try
                 {

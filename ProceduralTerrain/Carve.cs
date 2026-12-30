@@ -105,7 +105,14 @@ namespace ProceduralTerrain
         // Which path served the last Carve on this thread (bake decode / live carve / early exit) + its split. Read by
         // the [PT-serve] line so every slow serve names its source.
         [ThreadStatic] internal static string? _lastCarveSrc;
+        // Terrain generation sees the real biome (the ocean-island repaint is content-only).
         internal static void Carve(object? grid, int ox, int oz, int width, int yLo, int yHi, float gridScale = 0f, Voxheim.Core.HeightGrid? heightGrid = null, int voxelFloorY = int.MinValue)
+        {
+            OceanIslandBiomePatch.EnterTerrain();
+            try { CarveCore(grid, ox, oz, width, yLo, yHi, gridScale, heightGrid, voxelFloorY); }
+            finally { OceanIslandBiomePatch.ExitTerrain(); }
+        }
+        static void CarveCore(object? grid, int ox, int oz, int width, int yLo, int yHi, float gridScale, Voxheim.Core.HeightGrid? heightGrid, int voxelFloorY)
         {
             _lastCarveSrc = "exit-before-source";
             float s;
@@ -1678,12 +1685,29 @@ namespace ProceduralTerrain
                     avoidMi = -1;
                     SetupMark("avoidlocations");
                 }
+                // pt_composedump: the running surface at the dumped column after each mode (which mode moves it)
+                int dumpCell = -1; string? dumpPrev = null;
+                if (Plugin._composeDumpSb != null)
+                    for (int cx4 = 0; cx4 < cw4 && dumpCell < 0; cx4++)
+                    for (int cz4 = 0; cz4 < cw4; cz4++)
+                        if (ox - overlap + CellVoxel(cx4, cvXZ, bw) == Plugin._composeDumpVX && oz - overlap + CellVoxel(cz4, cvXZ, bw) == Plugin._composeDumpVZ)
+                        { dumpCell = cx4 * cw4 + cz4; Plugin._composeDumpSb.AppendLine($"# stages cell={dumpCell} hCell={_composeHCell![dumpCell]:F3}"); break; }
+                void DumpStage()
+                {
+                    if (dumpCell < 0 || dumpPrev == null) return;
+                    int dmi = Array.FindIndex(pipeline, m => m.Name == dumpPrev);
+                    float amp = dmi >= 0 ? _cb.bkModeParams![pipeline[dmi].PipelineIndex][0][dumpCell] : 0f;
+                    Plugin._composeDumpSb!.AppendLine($"# stage after {dumpPrev}: surface={SurfaceElevation(_runSDF!, dumpCell * ch, ch, extLoS2, yStep):F3} amp={amp:F3}");
+                    dumpPrev = null;
+                }
+                if (dumpCell >= 0) Plugin._composeDumpSb!.AppendLine($"# stage init: surface={SurfaceElevation(_runSDF!, dumpCell * ch, ch, extLoS2, yStep):F3}");
                 bool fullResSurf = cvXZ == 1 && cvY == 1 && Math.Max(_bakeCoarseXZ, 1) == 1 && Math.Max(_bakeCoarseY, 1) == 1;
                 foreach (var mode in pipeline)
                 {
                     _zoneSurf.on = false;
                     if (prevMode != null) SetupMark(prevMode);
                     FinishAvoid();
+                    DumpStage();
                     prevMode = mode.Name;
                     int mi = mode.PipelineIndex;
                     if (mi < 0) continue;
@@ -1699,6 +1723,7 @@ namespace ProceduralTerrain
                         if (p0a != null) for (int pi = 0; pi < p0a.Length; pi++) if (p0a[pi] > 0f) { active = true; break; }
                         if (!active) continue;
                     }
+                    dumpPrev = mode.Name;
                     if (mode.AvoidLocationsIdx >= 0 && nearbyLocs.Count > 0 && _cb.bkModeParams![mi][mode.AvoidLocationsIdx].Any(v => v > 0f))
                     { Array.Copy(_runSDF!, _avoidSnap!, cellCount * ch); avoidMi = mi; }
 
@@ -2921,6 +2946,7 @@ namespace ProceduralTerrain
                 }
                 if (prevMode != null) SetupMark(prevMode);
                 FinishAvoid();
+                DumpStage();
                 if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
                 { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
             }
@@ -3630,8 +3656,9 @@ namespace ProceduralTerrain
         internal static float ComposedSurfaceHeight(float wx, float wz, WorldGenerator? wg, int upTo = int.MaxValue)
         {
             long _csT0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            OceanIslandBiomePatch.EnterTerrain();
             try { return ComposedSurfaceHeightCore(wx, wz, wg, upTo); }
-            finally { _csCalls++; _csTotT += System.Diagnostics.Stopwatch.GetTimestamp() - _csT0; }
+            finally { OceanIslandBiomePatch.ExitTerrain(); _csCalls++; _csTotT += System.Diagnostics.Stopwatch.GetTimestamp() - _csT0; }
         }
         static float ComposedSurfaceHeightCore(float wx, float wz, WorldGenerator? wg, int upTo)
         {

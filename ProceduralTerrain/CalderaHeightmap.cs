@@ -113,12 +113,13 @@ namespace ProceduralTerrain
         [System.ThreadStatic] static Dictionary<int, SiteCache>? _siteCaches;
         internal static long _sitesHit, _sitesMiss;   // perf counters (approx; diagnostics)
 
-        public override float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P)
+        // THE nearest caldera site to (wx,wz) within its reach (Compose and the ocean-island repaint both use it).
+        internal bool NearestSite(float wx, float wz, WorldGenerator wg, float[] P, out Vector2 bestC, out float bestR, out float bestD2)
         {
-            float weight = P[1], spacing = P[2], radMin = P[3], radMax = P[4];
+            float spacing = P[2], radMin = P[3], radMax = P[4];
             float outerReach = Mathf.Max(1.05f, P[18]);
-            float warpAmp = P[25], containMargin = P[37], floodChance = P[38], floodDepth = P[39];
-
+            float warpAmp = P[25], containMargin = P[37];
+            bestC = default; bestR = 0f; bestD2 = float.MaxValue;
             int ccx = Mathf.FloorToInt(wx) >> CoarseShift, ccz = Mathf.FloorToInt(wz) >> CoarseShift;
             var caches = _siteCaches ??= new Dictionary<int, SiteCache>();
             if (!caches.TryGetValue(PipelineIndex, out var sc)) { sc = new SiteCache(); caches[PipelineIndex] = sc; }
@@ -135,15 +136,32 @@ namespace ProceduralTerrain
                 sc.cells[ckey] = sites;
             }
             else _sitesHit++;
-            if (sites.Count == 0) return baseH;
-            float bestD2 = float.MaxValue, bestR = 0f; Vector2 bestC = default;
+            if (sites.Count == 0) return false;
+            bestD2 = float.MaxValue;
             for (int i = 0; i < sites.Count; i++)
             {
                 float dx0 = sites[i].pos.x - wx, dz0 = sites[i].pos.y - wz, d2 = dx0 * dx0 + dz0 * dz0;
                 if (d2 < bestD2) { bestD2 = d2; bestR = sites[i].rad; bestC = sites[i].pos; }
             }
             float maxExt = bestR * outerReach * (1f + 0.5f * P[22]) + warpAmp + 0.1f * bestR;
-            if (bestD2 >= maxExt * maxExt) return baseH;
+            return bestD2 < maxExt * maxExt;
+        }
+
+        // Inside a caldera's owned footprint (the same Reff the lava paint owns).
+        internal bool InFootprint(float wx, float wz, WorldGenerator wg, float[] P)
+        {
+            if (!NearestSite(wx, wz, wg, P, out var c, out float r, out float d2)) return false;
+            var cp = Roll(c, r, P, wg, P[38], P[39]);
+            return d2 < cp.Reff * cp.Reff;
+        }
+
+        public override float Compose(float baseH, float wx, float wz, WorldGenerator wg, float[] P)
+        {
+            float weight = P[1], spacing = P[2], radMin = P[3], radMax = P[4];
+            float outerReach = Mathf.Max(1.05f, P[18]);
+            float warpAmp = P[25], containMargin = P[37], floodChance = P[38], floodDepth = P[39];
+
+            if (!NearestSite(wx, wz, wg, P, out Vector2 bestC, out float bestR, out float bestD2)) return baseH;
 
             CP cp = Roll(bestC, bestR, P, wg, floodChance, floodDepth);
             ERO ero = new ERO {

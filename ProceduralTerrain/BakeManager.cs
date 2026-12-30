@@ -84,7 +84,9 @@ namespace ProceduralTerrain
               .Append(_riverProtect.ToString("R", ci)).Append(',').Append(_riverCore.ToString("R", ci)).Append(',').Append(_riverEdge.ToString("R", ci)).Append(',').Append(_riverDomeHeight.ToString("R", ci)).Append(',').Append(_riverBandFade.ToString("R", ci)).Append(',')
               .Append(_blendMode).Append(',').Append(_composeMode).Append(',').Append(_eikonal ? 1 : 0).Append(',')
               .Append(_bakeCoarseXZ).Append(',').Append(_bakeCoarseY).Append(',').Append(_bakeStep).Append(',').Append(_noiseCount).Append(',')
-              .Append(_surfaceFullRes ? 1 : 0).Append(',').Append(_vanillaHeight ? 1 : 0).Append(",canvas1");   // canvas-only: zone Y bounds no longer double-count heightmap modes
+              .Append(_surfaceFullRes ? 1 : 0).Append(',').Append(_vanillaHeight ? 1 : 0).Append(",canvas1")    // canvas-only: zone Y bounds no longer double-count heightmap modes
+              .Append(",blendlerp1")
+              .Append(",islandpaint2");   // ocean-island repaint is content-only: terrain sees the real Ocean   // biome blend weights bilinear between the 4 m biome-grid nodes (were nearest-node)
             if (_eikonal && _eikonalMode != 0) sb.Append(_eikonalMode == 1 ? ",eik=lazy" : ",eik=end");
 
             uint hash = 2166136261u;
