@@ -28,6 +28,7 @@ namespace ProceduralTerrain
 
         // Terrain generation runs inside this: GetBiome answers the real biome.
         internal static void EnterTerrain() => _real++;
+        internal static bool InTerrain => _real > 0;
         internal static void ExitTerrain() => _real--;
 
         static void Postfix(float wx, float wy, ref Heightmap.Biome __result)   // wy is world Z
@@ -82,6 +83,21 @@ namespace ProceduralTerrain
         }
 
         internal static void ClearCache() => _gen++;
+    }
+
+    // GetBiomeHeight called directly with a biome (the minimap does: GetBiome → GetBiomeHeight) gets the REAL biome, so
+    // every caller sees the terrain's height; the canvas step inside runs in the terrain scope too.
+    [HarmonyPatch(typeof(WorldGenerator), nameof(WorldGenerator.GetBiomeHeight))]
+    static class OceanIslandBiomeHeightPatch
+    {
+        static void Prefix(WorldGenerator __instance, ref Heightmap.Biome biome, float wx, float wy)
+        {
+            bool outside = !OceanIslandBiomePatch.InTerrain;
+            OceanIslandBiomePatch.EnterTerrain();
+            // only undo the repaint (a caller passing some other biome on purpose keeps it)
+            if (outside && biome != Heightmap.Biome.Ocean && __instance.GetBiome(wx, wy) == Heightmap.Biome.Ocean) biome = Heightmap.Biome.Ocean;
+        }
+        static void Finalizer() => OceanIslandBiomePatch.ExitTerrain();
     }
 
     // Vanilla terrain generation: real biome throughout (heights, terrain tiles, distant LOD).

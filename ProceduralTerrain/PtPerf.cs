@@ -158,3 +158,30 @@ namespace ProceduralTerrain
         }
     }
 }
+
+namespace ProceduralTerrain
+{
+    // Plugin.Update split into contiguous sections: Begin(i) charges the time since the last Begin to the running
+    // section and starts section i; Begin(-1) closes the frame's last one. Spans accumulate from one [PT-hitch]
+    // watchdog check to the next = exactly the frame interval that check measures. Main thread only.
+    internal static class UpdSpan
+    {
+        static readonly string[] Names = { "drainMain", "corridorSync", "locWatch", "farlands", "alloc", "watchdog", "hmWrite", "cmds+reload",
+                                           "gcMeter", "prefetch", "rolling", "reserve", "hud", "underground", "mist", "cfgPoll" };
+        static readonly double[] Ms = new double[Names.Length];
+        static int _cur = -1; static long _t;
+        internal static void Begin(int i)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (_cur >= 0) Ms[_cur] += (now - _t) * 1000.0 / Stopwatch.Frequency;
+            _cur = i; _t = now;
+        }
+        internal static void Reset() => System.Array.Clear(Ms, 0, Ms.Length);
+        internal static string Format()
+        {
+            var sb = new System.Text.StringBuilder(); double sum = 0;
+            for (int i = 0; i < Ms.Length; i++) { sum += Ms[i]; if (Ms[i] >= 0.5) sb.Append(Names[i]).Append('=').Append(Ms[i].ToString("F1")).Append(' '); }
+            return sb.Append("total=").Append(sum.ToString("F1")).ToString();
+        }
+    }
+}

@@ -87,6 +87,18 @@ namespace ProceduralTerrain
             static void FindPost() { if (_inCap) _tFind += Dt(); }
             static void LocPost() { if (_inCap) _tLoc += Dt(); }
             static bool _probed;
+            // EVALUATION (pt_padskipbuild): TryCapture runs a full vanilla HeightmapBuilder.Build whose only outputs are
+            // base heights + corner biomes. PT keeps just the modifier list, which doesn't use them, so during OUR
+            // capture skip the build and hand back placeholders nobody reads. Real fix = a modifiers-only Voxheim call (bogey).
+            internal static bool SkipBuild = true;
+            static bool SkipBuildPre(HeightmapBuilder.HMBuildData data)
+            {
+                if (!_inCap || !SkipBuild) return true;
+                int n = (data.m_width + 1) * (data.m_width + 1);   // Voxheim validates the grid size: (width+1)^2 zeros
+                data.m_baseHeights = new List<float>(new float[n]);
+                data.m_cornerBiomes = new[] { BiomeSector.Empty, BiomeSector.Empty, BiomeSector.Empty, BiomeSector.Empty };
+                return false;
+            }
             static void Probe()
             {
                 if (_probed) return; _probed = true;
@@ -96,12 +108,13 @@ namespace ProceduralTerrain
                     if (m == null) { Log.LogWarning($"[PT-padcap] probe target missing for {post}"); return; }
                     h.Patch(m, prefix: new HarmonyMethod(typeof(PadModRegistry), nameof(T0)), postfix: new HarmonyMethod(typeof(PadModRegistry), post));
                 }
-                P(AccessTools.Method(typeof(HeightmapBuilder), "Build", new[] { typeof(HeightmapBuilder.HMBuildData) }), nameof(HmPost));
+                var build = AccessTools.Method(typeof(HeightmapBuilder), "Build", new[] { typeof(HeightmapBuilder.HMBuildData) });
+                P(build, nameof(HmPost));
+                if (build != null) h.Patch(build, prefix: new HarmonyMethod(typeof(PadModRegistry), nameof(SkipBuildPre)) { priority = Priority.First });
                 P(AccessTools.Method(typeof(ZDOMan), "FindSectorObjects", new[] { typeof(Vector2s), typeof(SimulationDistance), typeof(List<ZDO>), typeof(List<ZDO>) }), nameof(FindPost));
                 P(AccessTools.Method(AccessTools.TypeByName("Voxheim.Unity.AuthorityHeadlessExtractor"), "TryInspectLocation"), nameof(LocPost));
             }
             static (int, int) Key(float x, float z) => (Mathf.RoundToInt(x), Mathf.RoundToInt(z));
-
             internal static bool TryGet(float centerX, float centerZ, out PadMod[] mods)
                 => _map.TryGetValue(Key(centerX, centerZ), out mods!) && mods.Length > 0;
             internal static void Forget(Vector3 center) => _map.TryRemove(Key(center.x, center.z), out _);
@@ -146,6 +159,7 @@ namespace ProceduralTerrain
                     _lod ??= AccessTools.Field(typeof(Heightmap), "m_isDistantLod");
                     if (_lod != null && (bool)_lod.GetValue(__instance)) return;
                     var p = __instance.transform.position;
+                    var k0 = Key(p.x, p.z);
                     Probe();
                     _tHm = _tFind = _tLoc = 0;
                     long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -158,7 +172,7 @@ namespace ProceduralTerrain
                     if (ms > 20) Log.LogInfo($"[PT-padcap] slow capture ({p.x:F0},{p.z:F0}) {ms:F1}ms heightmap={_tHm:F1} find={_tFind:F1} locations={_tLoc:F1} other={ms - _tHm - _tFind - _tLoc:F1}");
                     if (_n % 50 == 0) Log.LogInfo($"[PT-padcap] {_n} captures avg={_sum / _n:F1}ms max={_max:F1}ms | avg heightmap={_sHm / _n:F1} find={_sFind / _n:F1} locations={_sLoc / _n:F1}");
                     if (!ok) return;
-                    var k = Key(p.x, p.z);
+                    var k = k0;
                     int was = _map.TryGetValue(k, out var prev) ? prev.Length : -1;
                     _map[k] = mods;
                     if (was != mods.Length) Log.LogInfo($"[PT-padreg] heightmap ({p.x:F0},{p.z:F0}) pad modifiers {(was < 0 ? "new" : was.ToString())} → {mods.Length}");

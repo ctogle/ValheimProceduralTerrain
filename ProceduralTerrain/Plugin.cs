@@ -2520,11 +2520,18 @@ namespace ProceduralTerrain
             new Terminal.ConsoleCommand("pt_memshared", "pt_memshared — size PT\u0027s shared caches (static fields) on a background thread; result in the log as [PT-memshared]", args => SharedMeter.Start("command"));
             new Terminal.ConsoleCommand("pt_padprobe", "pt_padprobe [radius=40] — nearest location saved vs current y, each flatten modifier\u0027s target vs our pad vs the shown surface, nearby objects\u0027 y vs surface; results in the log", args => PadProbe.Run(args.Args));
             new Terminal.ConsoleCommand("pt_surfcmp", "pt_surfcmp [radius=300] [step=8] — composed surface vs bake top surface (per biome) + nearby locations' Y vs each surface; results in the log", args => SurfaceCompare.Run(args));
-            new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; results in the log", args =>
+            new Terminal.ConsoleCommand("pt_padskipbuild", "pt_padskipbuild [on|off] — EVALUATION: skip the discarded vanilla heightmap build inside pad capture (default on)", args =>
+            {
+                if (args.Length >= 2) PadModRegistry.SkipBuild = args[1] != "off";
+                args.Context?.AddString($"[PT] padskipbuild = {(PadModRegistry.SkipBuild ? "on" : "off")}");
+                Log.LogInfo($"[PT-padcap] skipbuild = {PadModRegistry.SkipBuild}");
+            });
+            new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] [scripts] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; scripts = also per-script Update self time; results in the log", args =>
             {
                 float sec = 30f;
                 if (args.Length >= 2) float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sec);
-                LoopProf.Start(Mathf.Clamp(sec, 2f, 600f), args.Context);
+                bool scripts = false; for (int i = 1; i < args.Length; i++) if (args[i] == "scripts") scripts = true;
+                LoopProf.Start(Mathf.Clamp(sec, 2f, 600f), args.Context, scripts);
             });
             new Terminal.ConsoleCommand("pt_reskin", "pt_reskin [on|off] — auto re-skin loaded zones when their full-res bake lands (default off)", args =>
             {
@@ -3112,15 +3119,21 @@ namespace ProceduralTerrain
 
         void Update()
         {
-            DrainMainQueue(); CorridorSyncTick(); LocWatch.Tick();   // corridor data: server sends to waiting peers / client wait timeout
+            try { UpdateBody(); } finally { UpdSpan.Begin(-1); }
+        }
+        void UpdateBody()
+        {
+            UpdSpan.Begin(0); DrainMainQueue(); UpdSpan.Begin(1); CorridorSyncTick(); UpdSpan.Begin(2); LocWatch.Tick(); UpdSpan.Begin(3);   // corridor data: server sends to waiting peers / client wait timeout
             // ── FarLands: register our far-terrain height delta once the bake is loaded (self-guards; cheap no-op after) ──
             if (FarLandsBridge.IsPresent && (_bakeData != null || _bakeIndex != null))
                 FarLandsBridge.TryRegister();
 
 
             // ── Frame hitch watchdog (EVERY frame; dominator of a main-thread stall) ──────────────
+            UpdSpan.Begin(4);
             PtAlloc.Book(ref PtAlloc.Main, ref PtAlloc.MainCpu);
             PtAlloc.SampleHeap(); PtAlloc.MaybeLog();
+            UpdSpan.Begin(5);
             {
                 long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (_perfLastTs != 0)
@@ -3130,12 +3143,12 @@ namespace ProceduralTerrain
                     {
                         int g0 = GC.CollectionCount(0) - _perfGc0, g2 = GC.CollectionCount(2) - _perfGc2;
                         double ptMain = PtPerf.CarveMs + PtPerf.GwMs + PtPerf.SetMs + PtPerf.VegMs + PtPerf.CaveMs;
-                        Log.LogInfo($"[PT-hitch] frame={frameMs:F0}ms  PTmain={ptMain:F1}ms (carve={PtPerf.CarveMs:F1} set={PtPerf.SetMs:F1} gw={PtPerf.GwMs:F1} veg={PtPerf.VegMs:F1} cave={PtPerf.CaveMs:F1})  prefetch={PtPerf.PrefetchCarves}  gc0+{g0} gc2+{g2}");
+                        Log.LogInfo($"[PT-hitch] frame={frameMs:F0}ms  PTmain={ptMain:F1}ms (carve={PtPerf.CarveMs:F1} set={PtPerf.SetMs:F1} gw={PtPerf.GwMs:F1} veg={PtPerf.VegMs:F1} cave={PtPerf.CaveMs:F1})  prefetch={PtPerf.PrefetchCarves}  gc0+{g0} gc2+{g2}  ptUpdate({UpdSpan.Format()})");
                     }
                 }
                 _perfLastTs = nowTs;
                 _perfGc0 = GC.CollectionCount(0); _perfGc2 = GC.CollectionCount(2);
-                PtPerf.ResetFrame();
+                PtPerf.ResetFrame(); UpdSpan.Reset();
             }
 
             // Drain queued m_heights surface-writes on the MAIN THREAD (the writes do Unity calls that are
@@ -3143,11 +3156,13 @@ namespace ProceduralTerrain
             // any backlog catches up over the next frames (the write is a 2D-consumer output, so a frame of lag
             // is imperceptible). Deferral is safe: Carve populated _surfHCache before the enqueue, so the write
             // samples the committed surface — a not-yet-ready column just self-skips (TrySampleSurfaceY → false).
+            UpdSpan.Begin(6);
             for (int i = 0; i < 16 && _mheightsWriteQueue.TryDequeue(out var hc); i++)
                 PTGenerator.WritePtSurfaceToHeightmap(hc);
 
             // Self-heal our console commands: the Terminal rebuilds its command table after Awake (and mods may clear
             // it later), dropping ours — re-add whenever they're missing. Cheap (one dict ContainsKey most frames).
+            UpdSpan.Begin(7);
             if (Console.instance != null && !PtCommandsPresent())
             {
                 RegisterConsoleCommands();
@@ -3159,8 +3174,10 @@ namespace ProceduralTerrain
                 _hotReloadPending = false;
                 RecarveAll();
             }
+            UpdSpan.Begin(8);
             GcWatch.Tick();
             SharedMeter.Tick();
+            UpdSpan.Begin(9);
 
 
             // Demand-driven carve: the SpawnZone gate (SpawnZonePrefetchGate) requests carves as ZoneSystem
@@ -3168,14 +3185,18 @@ namespace ProceduralTerrain
             if (ZonePrefetcher.Active) ZonePrefetcher.Start();   // idempotent
 
             // Rolling bake: arm once a world/bake context is ready, then follow the player. Idempotent arm.
+            UpdSpan.Begin(10);
             if (RollingBake.Active) { RollingBake.Arm(); RollingBake.Tick(); RollingBake.Watchdog(); }
             else if (RollingBake.IsRunning) RollingBake.Stop();   // rollingbake toggled off (or download/dedicated) → stop the live session
             // Re-skin loaded zones whose full-res bake just landed. Throttled: FindObjectsOfTypeAll is not cheap.
+            UpdSpan.Begin(11);
             if (++_reserveFrame % 20 == 0 && PtPerf.CarveMs < 10f) DrainReserveQueue(_autoReskin ? 2 : 64);
+            UpdSpan.Begin(12);
             if (UnityEngine.Input.GetKeyDown(RollingHudKeyCode)) RollingBake.ShowHud = !RollingBake.ShowHud;   // hotkey toggle
             if (RollingBake.ShowHud && RollingBake.IsRunning) BakeProgressUI.Show();   // ensure the HUD overlay exists (idempotent; covers hot-reload toggling it on)
 
             // Track underground state for the LOD-hide toggle: player Y well below the carved surface = in a cave.
+            UpdSpan.Begin(13);
             if (_lodUnderground)
             {
                 var pl = Player.m_localPlayer;
@@ -3192,6 +3213,7 @@ namespace ProceduralTerrain
             // prefix skips emission + clears the system every frame; this 1 Hz sweep clears any particles already in
             // flight (e.g. right after the flag flips) and logs once so the log confirms the feature is live. Flip the
             // cfg back to re-enable (the prefix stops skipping; mist regrows).
+            UpdSpan.Begin(14);
             if (_hideMist)
             {
                 _mistSweepT += Time.deltaTime;
@@ -3212,6 +3234,7 @@ namespace ProceduralTerrain
             // Fast-poll while waiting for locations to finish generating (the time-sliced coroutine
             // fills them over several frames); BuildLocationCache no-ops until ZoneSystem reports
             // LocationsGenerated, then caches once. Settle to a slow poll for config changes after.
+            UpdSpan.Begin(15);
             int pollEvery = _locationsCached ? 300 : 10;
             if (++_pollFrame % pollEvery != 0) return;
 

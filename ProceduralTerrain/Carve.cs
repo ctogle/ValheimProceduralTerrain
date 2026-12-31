@@ -4136,8 +4136,9 @@ namespace ProceduralTerrain
         // Measured in real time, not retries: during world load the game retries spawn-area zones much faster than
         // the prefetcher can work (locations not cached yet), so a retry cap ran out at load → ~600-800 zones a
         // session fell back to vanilla veg/location placement on vanilla heights.
-        static readonly Dictionary<(int, int), (float first, float ready)> _waits = new();
-        const float GiveUpSec  = 20f;    // COARSE-PREFETCH fallback only (no bake workers): after the prefetcher became able to carve
+        static readonly Dictionary<(int, int), (float first, float ready, bool warned)> _waits = new();
+        // Stall-WARNING thresholds only (the gate never releases a zone early):
+        const float GiveUpSec  = 20f;    // coarse prefetch (no bake workers): since the prefetcher became able to carve
         // With the bake workers running, a queued zone is just waiting its (nearest-first) turn — a flat deadline gave
         // up on the whole outer ring of a new world (measured: every give-up 6-9 zones out). Only a carve that is
         // actually IN a worker's hands this long counts as stuck (worst measured carve: 142s).
@@ -4194,19 +4195,20 @@ namespace ProceduralTerrain
             // Ready = locations cached, player present, and the corridor warm-up finished (on a new world it builds
             // for ~60s and carves wait on it). World generation itself can hold zones for 100s+ before any of this.
             bool canWork = Plugin._locationsCached && !Plugin._corridorWarmBusy;
-            if (!_waits.TryGetValue(key, out var w)) w = (now, float.NaN);
+            if (!_waits.TryGetValue(key, out var w)) w = (now, float.NaN, false);
             if (canWork && float.IsNaN(w.ready)) w.ready = now;
             float waited = float.IsNaN(w.ready) ? 0f : now - w.ready;
             bool rolling = canWork && RollingBake.Urgent(ox, oz);              // bake workers carve it full-res, nearest first
             double inHand = rolling ? RollingBake.ActiveSecFor(ox, oz) : -1;
-            bool giveUp = rolling
-                ? (inHand >= StallSec || waited >= QueueBackstopSec)
-                : (waited >= GiveUpSec || (float.IsNaN(w.ready) && now - w.first >= BackstopSec));
-            if (giveUp)      // carve stuck/failed → don't wedge the zone
+            // NEVER give up: a zone let through before its carve exists gets vanilla placement, and its vegetation then
+            // carves on this thread (measured 33s → every client's RPC timed out). A slow/stuck carve shows as a held
+            // zone + this warning, never as wrong terrain or a frozen server.
+            bool stalled = rolling ? (inHand >= StallSec || waited >= QueueBackstopSec)
+                                   : (waited >= GiveUpSec || (float.IsNaN(w.ready) && now - w.first >= BackstopSec));
+            if (stalled && !w.warned)
             {
-                Plugin.Log.LogWarning($"[PT-prefetch] gate giving up on zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since carving was possible{(rolling ? $", {(inHand < 0 ? "still queued" : $"in a worker {inHand:F0}s")}" : ", coarse prefetch")}) — vanilla placement.");
-                _waits.Remove(key);
-                return true;
+                w.warned = true;
+                Plugin.Log.LogWarning($"[PT-prefetch] gate still holding zone ({ox},{oz}) after {now - w.first:F0}s ({waited:F0}s since carving was possible{(rolling ? $", {(inHand < 0 ? "still queued" : $"in a worker {inHand:F0}s")}" : ", coarse prefetch")}) — not releasing.");
             }
             _waits[key] = w;
             ZonePrefetcher.Request(ox, oz);   // coarse carve too, so Voxheim never live-carves it on the main thread; the bake's full-res version follows
@@ -4257,7 +4259,14 @@ namespace ProceduralTerrain
                 float vs = Plugin.ActiveScale();
                 var (vox, voz) = Plugin.ZoneOriginFromWorld(zoneCenterPos.x, zoneCenterPos.z, vs);
                 bool haveSurf; lock (Plugin._surfHCache) haveSurf = Plugin._surfHCache.ContainsKey((vox, voz));
-                if (!haveSurf)
+                if (!haveSurf && ZonePrefetcher.IsFarZone(vox, voz)) { }   // dungeon interiors: not PT terrain, nothing to conform to
+                else if (!haveSurf && ZonePrefetcher.Active)
+                {
+                    // the gate only lets a zone through once it's carved/baked, so this is a bug, not a slow path:
+                    // never carve on the main thread (a cold carve here froze the server 33s). Vanilla ground for this zone.
+                    Plugin.Log.LogError($"[PT-veg] zone ({vox},{voz}) reached vegetation placement with no carved surface — not carving on the main thread; vanilla ground.");
+                }
+                else if (!haveSurf)   // prefetch off by config: the on-demand carve is the only way to conform
                 {
                     Plugin.EnsureBakeLoaded();
                     var (vyLo, vyHi) = Plugin.ComputeYBoundsPublic(vox, voz, 64, vs, wg);
@@ -4441,7 +4450,17 @@ namespace ProceduralTerrain
             return Plugin.LocationSurfaceY(pos.x, pos.z, wg) - bury;
         }
 
-        static void Prefix(ZoneSystem.ZoneLocation location, ref Vector3 pos)
+        static void Prefix(ZoneSystem.ZoneLocation location, ref Vector3 pos, ZoneSystem.SpawnMode mode)
+        {
+            ScriptProf.LocBegin(location?.m_prefabName);
+            // Client mode = spawning from a LocationProxy whose position the placing peer already conformed (vanilla's
+            // CreateLocationProxy saves the pos this prefix set). That saved Y is the decision; recomputing it here
+            // duplicated it (measured: ~74% of client location-spawn time) and could disagree with the placer.
+            if (mode == ZoneSystem.SpawnMode.Client) return;
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { PrefixBody(location, ref pos); } finally { ScriptProf.LocAdd(3, PtPerf.MsSince(t0)); }
+        }
+        static void PrefixBody(ZoneSystem.ZoneLocation? location, ref Vector3 pos)
         {
             var wg = WorldGenerator.instance;
             if (wg == null) return;
@@ -4457,7 +4476,9 @@ namespace ProceduralTerrain
 
         static void Postfix(ZoneSystem.ZoneLocation location, Vector3 pos, ZoneSystem.SpawnMode mode, List<GameObject> spawnedGhostObjects)
         {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             try { LocWatch.AfterSpawn(location, pos, mode, spawnedGhostObjects); } catch (Exception e) { Plugin.Log.LogWarning($"[PT-locwatch] {e.Message}"); }
+            ScriptProf.LocAdd(4, PtPerf.MsSince(t0));
         }
     }
 

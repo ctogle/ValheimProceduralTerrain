@@ -90,7 +90,7 @@ namespace ProceduralTerrain
             lock (_corrPendingPeers) _corrPendingPeers.Clear();
             _corrRx.Clear(); _corrRxExpected = -1;
             _corridorAwaitServer = false;
-            _corrHoldReleased = false;
+            _corrStallLogged = false;
         }
 
         // ---- (2) hold ----------------------------------------------------------------------------------------------
@@ -98,10 +98,10 @@ namespace ProceduralTerrain
         internal static volatile bool _corridorAwaitServer;
         static float _corrAwaitSince;
         const float CorrAwaitTimeoutSec = 120f;   // server never answered (older PT build) → build locally (zones stay held meanwhile)
-        // Released if the warm-up makes no progress for CorrStallSec (a stuck build must not leave the world empty); logged.
-        static volatile bool _corrHoldReleased;
+        // Never released: a stall past CorrStallSec is logged as an error, zones stay held.
+        static bool _corrStallLogged;
         const float CorrStallSec = 120f;
-        internal static bool CorridorHold => !_corrHoldReleased && (_corridorWarmBusy || _corridorAwaitServer);
+        internal static bool CorridorHold => (_corridorWarmBusy || _corridorAwaitServer);
         static double _wdLastLog;
         static int _holdLogs;
         internal static void NoteHold(string what)
@@ -122,12 +122,14 @@ namespace ProceduralTerrain
                 if (still > 15 && now - _wdLastLog > 15)
                 {
                     _wdLastLog = now;
-                    Log.LogWarning($"[PT-corridorwatch] warm-up at \"{_warmStage}\" for {still:F0}s (hold {(_corrHoldReleased ? "RELEASED" : "on")})");
+                    Log.LogWarning($"[PT-corridorwatch] warm-up at \"{_warmStage}\" for {still:F0}s (holding zones)");
                 }
-                if (still > CorrStallSec && !_corrHoldReleased)
+                // never release: zones generated before the networks exist come out wrong (and locations get placed on
+                // them for good). A real hang shows as a held world + these warnings, never as wrong terrain.
+                if (still > CorrStallSec && !_corrStallLogged)
                 {
-                    _corrHoldReleased = true;
-                    Log.LogError($"[PT-corridorwatch] warm-up stuck at \"{_warmStage}\" for {still:F0}s — RELEASING the zone hold (zones generate as before; carves may wait on the build).");
+                    _corrStallLogged = true;
+                    Log.LogError($"[PT-corridorwatch] warm-up at \"{_warmStage}\" for {still:F0}s — still holding zones (not releasing).");
                 }
             }
             if (ZNet.instance.IsServer())

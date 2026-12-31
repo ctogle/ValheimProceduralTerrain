@@ -652,6 +652,17 @@ namespace ProceduralTerrain
             var cand = new List<int>();
             Plugin.CsProfReset();
             long _sh0 = Plugin._surfHits, _sc0 = Plugin._surfComputed, _sr0 = Plugin._surfReused;
+            // the overburden samples (one cold zone each) are independent → run them in parallel up front; the loop
+            // below stays serial and reads them, so counters and cand order are exactly as before.
+            var shallow = new bool[nv];
+            System.Threading.Tasks.Parallel.For(0, nv, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 8 }, v =>   // cap: each thread keeps ~25MB compose scratch
+            {
+                if (usedDeg[v] < 3 || isOcean[v]) return;
+                if (biomeMask != 0 && (biomeMask & (int)wg.GetBiome(g.Verts[v].x, g.Verts[v].y)) == 0) return;
+                if (g.VertClearance[v] < minClearance) return;
+                if (wg.GetBiomeArea(new Vector3(g.Verts[v].x, 0f, g.Verts[v].y)) == Heightmap.BiomeArea.Edge) return;
+                shallow[v] = Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg, surfUpTo) < waterY + minOverburden;
+            });
             for (int v = 0; v < nv; v++)
             {
                 if (usedDeg[v] < 3) continue;
@@ -665,12 +676,12 @@ namespace ProceduralTerrain
                 // (cheap tests first: all must pass, so the order changes only which reject counter fires, not the result)
                 if (g.VertClearance[v] < minClearance) { cRejClear++; continue; }
                 if (wg.GetBiomeArea(new Vector3(g.Verts[v].x, 0f, g.Verts[v].y)) == Heightmap.BiomeArea.Edge) { cRejEdge++; continue; }
-                if (Plugin.ComposedSurfaceSample(g.Verts[v].x, g.Verts[v].y, wg, surfUpTo) < waterY + minOverburden) { cRejShallow++; continue; }
+                if (shallow[v]) { cRejShallow++; continue; }
                 cand.Add(v);
             }
             _nbJuncMs = (System.Diagnostics.Stopwatch.GetTimestamp() - _tj0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             _nbCounts = $"verts={nv} mouths={cMouthUsed} routed={cRouted} junctions={cJunc} shallowChecked={cJunc - cRejOcean - cRejBiome - cRejClear - cRejEdge}";
-            Plugin.Log.LogInfo($"[PT-netsurf] stage={surfUpTo} junction pass {_nbJuncMs:F0}ms: surfNodes hit={Plugin._surfHits - _sh0} computed={Plugin._surfComputed - _sc0} reused={Plugin._surfReused - _sr0}; composed {Plugin.CsProfReport()}");
+            Plugin.Log.LogInfo($"[PT-netsurf] stage={surfUpTo} junction pass {_nbJuncMs:F0}ms (parallel; per-thread counters below are this thread only): surfNodes hit={Plugin._surfHits - _sh0} computed={Plugin._surfComputed - _sc0} reused={Plugin._surfReused - _sr0}; composed {Plugin.CsProfReport()}");
             cand.Sort((a, b) => usedDeg[a] != usedDeg[b] ? usedDeg[b].CompareTo(usedDeg[a]) : a.CompareTo(b));
             var atriums = new List<Atrium>();
             float mr2 = mergeRadius > 0f ? mergeRadius * mergeRadius : 0f;
