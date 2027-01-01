@@ -237,8 +237,7 @@ namespace ProceduralTerrain
             // EnsureFixpoint already built this zone's raw field (setup + fill) while checking it as a neighbour →
             // take it and skip both. Nothing after the fill reads setup state except the two mode flags stored with it.
             bool any3dActive = false;
-            // pt_nbrcheck proved this matches a fresh carve exactly (3 zones); the earlier mismatch was the island-cap bug.
-            bool nbReused = !_nbrFillOnly && heightGrid == null && Plugin._bakeCheckRemaining <= 0 && Plugin._composeDumpSb == null && !_noNbrReuse
+            bool nbReused = heightGrid == null
                 && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out anyPipelineActive, out any3dActive);
             bool nbFillReused = false;
             if (nbReused)
@@ -256,15 +255,8 @@ namespace ProceduralTerrain
 
             ModeActivity(knownVanilla, out anyPipelineActive, out any3dActive);
             }
-            // pt_bakecheck: capture the per-column surface the carve uses, to compare against buf's crossing + raw GetHeight.
-            if (Plugin._bakeCheckRemaining > 0)
-            {
-                if (Plugin._dbgSurfH == null || Plugin._dbgSurfH.Length < bw * bw) Plugin._dbgSurfH = new float[bw * bw];
-                System.Array.Fill(Plugin._dbgSurfH, float.NaN);
-            }
-            else Plugin._dbgSurfH = null;
-            if (nbReused) { }   // field taken from NeighborFieldCache above (test only)
-            else if (heightGrid == null && Plugin._dbgSurfH == null && Plugin._composeDumpSb == null && !_noNbrReuse
+            if (nbReused) { }   // field taken from NeighborFieldCache above
+            else if (heightGrid == null
                 && NeighborFieldCache.TryTake(ox, oz, extLo, bh, bw, buf, out _, out _))
             { nbFillReused = true; }   // fill-only reuse (setup still ran): EnsureFixpoint built this raw field as a neighbour
             else if (anyPipelineActive && any3dActive)
@@ -272,37 +264,11 @@ namespace ProceduralTerrain
             else
                 VanillaFill(buf, bw, bh, extLo, s, ox, oz, overlap, wg, heightGrid);   // vanilla OR heightmap-only (canvas on) → emit the composed surface at full res
             _phFill = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (_captureField && _capStepHashes != null)
-            {
-                _capStepHashes.Add(("fill-heights", _capHHash));
-                ulong lh = 14695981039346656037UL; var lsb = new System.Text.StringBuilder();
-                foreach (var (lp, lr) in nearbyLocs)
-                {
-                    foreach (float f in new[] { lp.x, lp.y, lr }) { lh ^= (uint)BitConverter.SingleToInt32Bits(f); lh *= 1099511628211UL; }
-                    lsb.Append($"({lp.x:F0},{lp.y:F0})r={lr:F1} ");
-                }
-                _capStepHashes.Add(("loc-radii", lh));
-                _capLocsStr = lsb.Length == 0 ? "none" : lsb.ToString().TrimEnd();
-                _capStepHashes.Add(("modeparams", HashModeArrays(_cb.bkModeParams, cw4 * cw4)));
-                _capStepHashes.Add(("fill", HashF(buf, bw * bh * bw)));
-            }
-            _lastCarveNbReused = nbReused || nbFillReused;
 
             int blurPasses = BlurPassesFor(cw4, anyPipelineActive, out var blurProf);
 
             BlurField(buf, tmp, orig, bw, bh, blurPasses, blurProf);
             _phBlur = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (_captureField && _capStepHashes != null) _capStepHashes.Add(("blur", HashF(buf, bw * bh * bw)));
-            if (_captureField)
-            {
-                int n = bw * bh * bw; var sol = new bool[n];
-                for (int i = 0; i < n; i++) sol[i] = buf[i] < 0f;
-                _capSolid = sol; _capBw = bw; _capBh = bh;
-                _capField = new float[n]; Array.Copy(buf, _capField, n);
-                _capSetupMs = (_phSetup - _ph0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                _capEikMs = 0; if (_setupMarks != null) foreach (var (l, ms) in _setupMarks) if (l == "eikonal") _capEikMs += ms;
-                _capEikRunsAtCap = _capEikRuns;
-            }
 
             long _iA = System.Diagnostics.Stopwatch.GetTimestamp(), _iFlood = _iA, _iLabel = _iA, _iResolve = _iA, _iReground = _iA;
             double _nbB0 = _nbrBuildMs, _nbW0 = _nbrWaitMs;
@@ -594,86 +560,6 @@ namespace ProceduralTerrain
             if (_ptot > 2000.0 || (Verbose && _ptot > 5.0))
                 (_ptot > 2000.0 || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] setupMarks={_setupMarkSum:F1} setupUnmarked={_pms(_ph0,_phSetup) - _setupMarkSum:F1} corridorNetInSetup={_setupNetMs:F1} corridorNetTotal={_netMs:F1} {_islandSplit} fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh}) mem=[heap {GC.GetTotalMemory(false) >> 20}MB, this carve {(GC.GetTotalMemory(false) - _carveMem0) / 1048576.0:+0;-0}MB; setup {_setupMemStr}]");
 
-            if (_dumpZonesRemaining > 0)
-            {
-                _dumpZonesRemaining--;
-                DumpZoneData(ox, oz, overlap, s, wg, cw4Early, bw, bh, extLo, buf);
-            }
-        }
-
-        // ── Zone data dump ───────────────────────────────────────────────────────
-        static void DumpZoneData(int ox, int oz, int overlap, float s, WorldGenerator wg,
-                                  int cw4, int bw, int bh, int extLo, float[] buf)
-        {
-            try
-            {
-                float coarseStep = CellVox * s;
-                int pad = (int)(_biomeBlendRadius / coarseStep) + 2;
-                int pcw = cw4 + 2 * pad;
-
-                var sb = new System.Text.StringBuilder();
-                sb.AppendLine("{");
-                sb.AppendLine($"  \"zone\": {{ \"ox\": {ox}, \"oz\": {oz}, \"overlap\": {overlap}, \"s\": {s}, \"bw\": {bw}, \"bh\": {bh}, \"extLo\": {extLo}, \"cw4\": {cw4}, \"blendRadius\": {_biomeBlendRadius} }},");
-
-                sb.Append("  \"biomeGrid\": { \"pcw\": "); sb.Append(pcw); sb.AppendLine(",");
-                sb.Append("    \"data\": [");
-                if (_biomeFrac != null)
-                {
-                    for (int i = 0; i < pcw * pcw; i++)
-                    {
-                        if (i > 0) sb.Append(',');
-                        int dom = 0; float domF = 0f;
-                        for (int sl = 0; sl < MaxBiomeSlots; sl++)
-                        {
-                            float f = _biomeFrac[i * MaxBiomeSlots + sl];
-                            if (f > domF) { domF = f; dom = sl; }
-                        }
-                        sb.Append(dom);
-                    }
-                }
-                sb.AppendLine("] },");
-
-                sb.AppendLine("  \"blendedProfs\": [");
-                for (int cx4 = 0; cx4 < cw4; cx4++)
-                for (int cz4 = 0; cz4 < cw4; cz4++)
-                {
-                    int idx = cx4 * cw4 + cz4;
-                    bool last = (cx4 == cw4 - 1 && cz4 == cw4 - 1);
-                    float wx = (ox - overlap + cx4 * CellVox) * s, wz = (oz - overlap + cz4 * CellVox) * s;
-                    int pIdx2 = (cx4 + pad) * pcw + (cz4 + pad);
-                    int biomeRaw = -1;
-                    if (_biomeFrac != null) { float domF2=0f; for(int sl=0;sl<MaxBiomeSlots;sl++){float f=_biomeFrac[pIdx2*MaxBiomeSlots+sl];if(f>domF2){domF2=f;biomeRaw=sl;}} }
-                    float totW  = (_biomeTotW    != null && idx < _biomeTotW.Length)    ? _biomeTotW[idx]    : -1f;
-                    float blur  = (_blendedProfs != null && idx < _blendedProfs.Length) ? _blendedProfs[idx].blur_passes    : -1f;
-                    float flD   = (_blendedProfs != null && idx < _blendedProfs.Length) ? _blendedProfs[idx].floorDepth : -1f;
-                    sb.AppendLine($"    {{\"cx4\":{cx4},\"cz4\":{cz4},\"wx\":{wx:F1},\"wz\":{wz:F1},\"biome\":{biomeRaw},\"totW\":{totW:F3},\"blur\":{blur:F2},\"floorDepth\":{flD:F2}}}{(last ? "" : ",")}");
-                }
-                sb.AppendLine("  ],");
-
-                int midZ = bw / 2;
-                sb.AppendLine($"  \"sdfSlice\": {{ \"fixedBufZ\": {midZ}, \"worldZ\": {(oz * s + (midZ - overlap) * s):F1},");
-                sb.Append("    \"data\": [");
-                for (int cx = 0; cx < bw; cx++)
-                {
-                    if (cx > 0) sb.Append(',');
-                    sb.Append('[');
-                    for (int cy = 0; cy < bh; cy++)
-                    {
-                        if (cy > 0) sb.Append(',');
-                        float v = buf[(cx * bh + cy) * bw + midZ];
-                        sb.Append(v.ToString("F3"));
-                    }
-                    sb.Append(']');
-                }
-                sb.AppendLine("] }");
-                sb.AppendLine("}");
-
-                string outPath = Path.Combine(BepInEx.Paths.ConfigPath, $"voxcaves_dump_{ox}_{oz}.json");
-                File.WriteAllText(outPath, sb.ToString());
-                Log.LogInfo($"[ProceduralTerrain] Dump written → {outPath}");
-                Log.LogInfo($"[ProceduralTerrain] Dump → {outPath}");
-            }
-            catch (Exception ex) { Log.LogError($"[ProceduralTerrain] Dump failed: {ex.Message}"); }
         }
 
         // ── Cross-zone face cache helpers ─────────────────────────────────────────
@@ -685,7 +571,6 @@ namespace ProceduralTerrain
         static bool BakeServeCandidate(int ox, int oz, int width, out BakeZone e)
         {
             e = null!;
-            if (Plugin._composeDumpSb != null || _forceFreshCarve) return false;
             if (_parallelBakeActive && System.Threading.Thread.CurrentThread.ManagedThreadId != Plugin._mainThreadId) return false;
             return TryGetBakeZone(ox, oz, out e) && e != null && e.bw == width + 2 * _overlap;
         }
@@ -876,40 +761,9 @@ namespace ProceduralTerrain
         [ThreadStatic] static string? _setupTopStr;
         [ThreadStatic] static double _setupMarkSum, _setupNetMs;
         [ThreadStatic] static string? _islandSplit;
-        // pt_nbrcheck: hash of the running coarse field after every setup step (only while _captureField), so two carves
-        // can be compared step by step and the first divergent step named.
-        [ThreadStatic] internal static List<(string label, ulong hash)>? _capStepHashes;
-        [ThreadStatic] static int _runLen;
-        [ThreadStatic] static bool _runHashOn;
-        [ThreadStatic] static ulong _capHHash;
-        [ThreadStatic] internal static string? _capLocsStr;
-        static ulong HashF(float[] a, int n)
-        {
-            ulong h = 14695981039346656037UL;
-            for (int i = 0; i < n && i < a.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(a[i]); h *= 1099511628211UL; }
-            return h;
-        }
-        static ulong HashModeArrays(float[][][]? m, int n)   // only the cells this carve uses (arrays are grow-only, tails stale)
-        {
-            ulong h = 14695981039346656037UL;
-            if (m == null) return h;
-            foreach (var mode in m) if (mode != null) foreach (var p in mode) if (p != null)
-                for (int i = 0; i < n && i < p.Length; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(p[i]); h *= 1099511628211UL; }
-            return h;
-        }
-        static void SetupMarkReset() { _nbrBuildMs = 0; _nbrWaitMs = 0; _netMs = 0; _nbrBuilds = 0; (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); (_setupMemMarks ??= new List<(string, long)>()).Clear(); _setupMemT = _carveMem0 = GC.GetTotalMemory(false); _runHashOn = false; _capStepHashes?.Clear(); _capHHash = 14695981039346656037UL; }
+        static void SetupMarkReset() { _nbrBuildMs = 0; _nbrWaitMs = 0; _netMs = 0; _nbrBuilds = 0; (_setupMarks ??= new List<(string, double)>()).Clear(); _setupMarkT = System.Diagnostics.Stopwatch.GetTimestamp(); (_setupMemMarks ??= new List<(string, long)>()).Clear(); _setupMemT = _carveMem0 = GC.GetTotalMemory(false); }
         static void SetupMark(string label)
         {
-            if (_captureField)
-            {
-                if (label == "runinit") _runHashOn = true;
-                if (_runHashOn && _runSDF != null && _runLen > 0 && _runLen <= _runSDF.Length)
-                {
-                    ulong h = 14695981039346656037UL;
-                    for (int i = 0; i < _runLen; i++) { h ^= (uint)BitConverter.SingleToInt32Bits(_runSDF[i]); h *= 1099511628211UL; }
-                    (_capStepHashes ??= new List<(string, ulong)>()).Add((label, h));
-                }
-            }
             long t = System.Diagnostics.Stopwatch.GetTimestamp();
             _setupMarks?.Add((label, (t - _setupMarkT) * 1000.0 / System.Diagnostics.Stopwatch.Frequency));
             _setupMarkT = t;
@@ -935,7 +789,6 @@ namespace ProceduralTerrain
         [ThreadStatic] static double _nbrBuildMs, _nbrWaitMs, _netMs;
         [ThreadStatic] static int _nbrBuilds;
         static double TsMs(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-        [ThreadStatic] internal static bool _forceFreshCarve;      // pt_rangediff: skip the bake serve
         [ThreadStatic] internal static bool _forceRangeOverride;   // pt_rangediff: carve on the caller's range (old live behaviour)
         internal static readonly System.Collections.Concurrent.ConcurrentDictionary<(int, int), (int lo, int hi)> _voxScan = new();   // last Voxheim InitialScan per zone (pt_rangediff)
         [ThreadStatic] static float _mdPeakX, _mdPeakZ;
@@ -959,7 +812,6 @@ namespace ProceduralTerrain
             bool waited = _rollCapturing && WaitForZoneFace((zox, zoz), out claimedN);
             _nbrWaitMs += TsMs(tw, System.Diagnostics.Stopwatch.GetTimestamp());
             if (waited && _zoneFaceCache.TryGetValue((zox, zoz), out nc) && nc.percolValid && nc.res == res) return nc;
-            bool capWas = _captureField; _captureField = false;   // pt_nbrcheck: neighbour setups aren't this carve's steps
             string why = _zoneFaceEverValid.ContainsKey((zox, zoz)) ? "evicted" : HasBakedZone(zox, zoz) ? "baked" : "new";
             System.Threading.Interlocked.Increment(ref why == "evicted" ? ref _nbrWhyEvicted : ref why == "baked" ? ref _nbrWhyBaked : ref _nbrWhyNew);
             try
@@ -972,7 +824,7 @@ namespace ProceduralTerrain
                 Log.LogInfo($"[PT-nbr] ({ox},{oz}) rebuilt neighbour ({zox},{zoz}): {why}  (totals evicted={_nbrWhyEvicted} baked={_nbrWhyBaked} new={_nbrWhyNew}; nbrfield {NeighborFieldCache.Count} fields {NeighborFieldCache.Bytes >> 20}MB)");
                 return r;
             }
-            finally { _captureField = capWas; if (claimedN) ReleaseZone((zox, zoz)); }
+            finally { if (claimedN) ReleaseZone((zox, zoz)); }
         }
 
         // Which of this zone's ungrounded face regions are grounded THROUGH neighbours: union-find over
@@ -1624,7 +1476,6 @@ namespace ProceduralTerrain
                 int ch = (bh + cvY - 1) / cvY + 1;              // coarse-Y levels (Y cell = cvY voxels), +1 guard
                 int cellCount = cw4 * cw4;
                 if (_runSDF     == null || _runSDF.Length     < cellCount * ch) _runSDF     = new float[cellCount * ch];
-                _runLen = cellCount * ch;
                 if (_composeInH == null || _composeInH.Length < cellCount)
                 { _composeInH = new float[cellCount]; _composeInGX = new float[cellCount]; _composeInGZ = new float[cellCount]; _composeInGMag = new float[cellCount]; }
                 if (_composeHCell == null || _composeHCell.Length < cellCount)
@@ -1685,29 +1536,12 @@ namespace ProceduralTerrain
                     avoidMi = -1;
                     SetupMark("avoidlocations");
                 }
-                // pt_composedump: the running surface at the dumped column after each mode (which mode moves it)
-                int dumpCell = -1; string? dumpPrev = null;
-                if (Plugin._composeDumpSb != null)
-                    for (int cx4 = 0; cx4 < cw4 && dumpCell < 0; cx4++)
-                    for (int cz4 = 0; cz4 < cw4; cz4++)
-                        if (ox - overlap + CellVoxel(cx4, cvXZ, bw) == Plugin._composeDumpVX && oz - overlap + CellVoxel(cz4, cvXZ, bw) == Plugin._composeDumpVZ)
-                        { dumpCell = cx4 * cw4 + cz4; Plugin._composeDumpSb.AppendLine($"# stages cell={dumpCell} hCell={_composeHCell![dumpCell]:F3}"); break; }
-                void DumpStage()
-                {
-                    if (dumpCell < 0 || dumpPrev == null) return;
-                    int dmi = Array.FindIndex(pipeline, m => m.Name == dumpPrev);
-                    float amp = dmi >= 0 ? _cb.bkModeParams![pipeline[dmi].PipelineIndex][0][dumpCell] : 0f;
-                    Plugin._composeDumpSb!.AppendLine($"# stage after {dumpPrev}: surface={SurfaceElevation(_runSDF!, dumpCell * ch, ch, extLoS2, yStep):F3} amp={amp:F3}");
-                    dumpPrev = null;
-                }
-                if (dumpCell >= 0) Plugin._composeDumpSb!.AppendLine($"# stage init: surface={SurfaceElevation(_runSDF!, dumpCell * ch, ch, extLoS2, yStep):F3}");
                 bool fullResSurf = cvXZ == 1 && cvY == 1 && Math.Max(_bakeCoarseXZ, 1) == 1 && Math.Max(_bakeCoarseY, 1) == 1;
                 foreach (var mode in pipeline)
                 {
                     _zoneSurf.on = false;
                     if (prevMode != null) SetupMark(prevMode);
                     FinishAvoid();
-                    DumpStage();
                     prevMode = mode.Name;
                     int mi = mode.PipelineIndex;
                     if (mi < 0) continue;
@@ -1723,7 +1557,6 @@ namespace ProceduralTerrain
                         if (p0a != null) for (int pi = 0; pi < p0a.Length; pi++) if (p0a[pi] > 0f) { active = true; break; }
                         if (!active) continue;
                     }
-                    dumpPrev = mode.Name;
                     if (mode.AvoidLocationsIdx >= 0 && nearbyLocs.Count > 0 && _cb.bkModeParams![mi][mode.AvoidLocationsIdx].Any(v => v > 0f))
                     { Array.Copy(_runSDF!, _avoidSnap!, cellCount * ch); avoidMi = mi; }
 
@@ -1731,7 +1564,7 @@ namespace ProceduralTerrain
                     // (floors + ceilings) via |D| − rEff, reading the running distance field in place.
                     // Needs eikonal=true for metric |D|. Skips the normal bake/compose path.
                     if (needsEikonal && eikLazy && eikDirty && (eikEnd ? mode is SurfaceBlobs : mode.NeedsEikonal))
-                    { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); eikDirty = false; EikCount(); SetupMark("eikonal"); }
+                    { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); eikDirty = false; SetupMark("eikonal"); }
                     if (mode is SurfaceBlobs)
                     {
                         // Discrete spheres CENTERED ON the surface → clear hemispheres. Snap a jittered
@@ -2864,7 +2697,7 @@ namespace ProceduralTerrain
                                     $"reused(in-zone)={_surfReused - sr0} cached={_surfHits - sh0} | composed {CsProfReport()}");
                         }
                         Log.LogDebug($"[PT-blobs] centers={centers.Count} L={L:F0} rad=[{minR:F1},{maxR:F1}] stretchN={stretchN:F1} carve={carve} branches={branchEvents} branchprob={branchProb:F2} flow={flowSteer:F2} hub={hubSeek:F2} maxreach={maxChainReach:F0}m ridgeratio={ridgeRatio:F1} solidVoxels={dbgHit} curv=[{curvMin:F3},{curvMax:F3}] shafts={shaftStamps.Count}");
-                        if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                        if (needsEikonal && !eikLazy) { SetupMark(mode.Name); RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); SetupMark("eikonal"); }
                         else eikDirty = true;
                         continue;
                     }
@@ -2940,15 +2773,14 @@ namespace ProceduralTerrain
                     // (current modes read zero-crossing elevation/normal, which don't need |grad|=1;
                     // this per-mode pass is what makes fine coarseXZ explode, so it's off by default).
                     SetupMark("compose");
-                    if (needsEikonal && !eikLazy) { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                    if (needsEikonal && !eikLazy) { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); SetupMark("eikonal"); }
                     else eikDirty = true;
                     prevMode = null;
                 }
                 if (prevMode != null) SetupMark(prevMode);
                 FinishAvoid();
-                DumpStage();
                 if (needsEikonal && eikLazy && eikDirty)   // one final pass: the output field is a true distance (terracing fix)
-                { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); EikCount(); SetupMark("eikonal"); }
+                { RedistanceEikonal(_runSDF!, cw4, cw4, ch, xzStep, xzStep, yStep, 2); SetupMark("eikonal"); }
             }
             SetupMark("tail");
         }
@@ -3076,7 +2908,6 @@ namespace ProceduralTerrain
         // distance from the zero-crossing (|grad|=1) while preserving sign and the surface. Grid nx*nz
         // columns of height bh, layout [(cx*nz+cz)*bh + cy]; per-axis world spacings hx,hz (XZ), hy (Y)
         // — anisotropy handled in the Godunov solve. Fully deterministic (fixed sweep orders).
-        static void EikCount() { if (_captureField) _capEikRuns++; }
         static void RedistanceEikonal(float[] f, int nx, int nz, int bh, float hx, float hy, float hz, int rounds)
         {
             int n = nx * nz * bh;
@@ -3760,7 +3591,6 @@ namespace ProceduralTerrain
                     h = heightGrid[ix, iz] * s;                                   // owned: Voxheim heights (groundwork baked in)
                 else
                     h = wg != null ? GroundHeight((ox - overlap + cx) * s, (oz - overlap + cz) * s, wg) : 0f;  // skirt: vanilla
-                if (Plugin._dbgSurfH != null && cx * bw + cz < Plugin._dbgSurfH.Length) Plugin._dbgSurfH[cx * bw + cz] = h;
                 for (int cy = 0; cy < bh; cy++)
                     buf[(cx * bh + cy) * bw + cz] = (extLo + cy) * s - h;         // SDF: >0 air above the surface, <0 solid below
             }
@@ -3933,7 +3763,6 @@ namespace ProceduralTerrain
             int pLen2 = pipeline.Length;
             int cv = CellVox;               // voxels per coarse cell (coarseMult knob)
             float invCv = 1f / cv;
-            if (Plugin._bakeCheckRemaining > 0) { Plugin._dbgCellXZ = cv; Plugin._dbgCellY = CellVoxY; }   // pt_bakecheck: record reconstruction res
             if (Plugin._modeColCtx == null || Plugin._modeColCtx.Length < pLen2)
                 Plugin._modeColCtx = new ModeColCtx[pLen2];
             for (int cx = 0; cx < bw; cx++)
@@ -3969,13 +3798,11 @@ namespace ProceduralTerrain
                         if (!_parallelBakeActive && _heightCache.TryAdd(hKey, h)) NoteHeightCacheAdd();
                     }
                 }
-                if (_captureField) { _capHHash ^= (uint)BitConverter.SingleToInt32Bits(h); _capHHash *= 1099511628211UL; }   // pt_nbrcheck: ground heights the fill used
                 // (heightmap modes are already in h: composed into GetBiomeHeight — CanvasInjection)
                 float locFac     = 1f;
                 float locSuppress = 0f, locDomeTop = 1e9f;   // dome over the location (1e9 = full column / off)
                 RiverColumn(worldX, worldZ, wg, out float riverSuppress, out float riverDomeTop);   // per-column strength + dome top; band applied per-voxel below
                 float effectiveH = h;
-                if (Plugin._dbgSurfH != null && cx * bw + cz < Plugin._dbgSurfH.Length) Plugin._dbgSurfH[cx * bw + cz] = effectiveH;   // pt_bakecheck: compose-path surface height
                 // STATUS QUO protection = fade PT terrain back toward the vanilla location pad (the bubble). RIDE-COMPOSED
                 // (conformLocations) deliberately SKIPS this fade so the composed PT surface stays at the location and the
                 // groundwork pad (re-based to composed) rides on top. Gated → conform OFF is byte-for-byte the old path.
@@ -4037,14 +3864,11 @@ namespace ProceduralTerrain
                 // ABSOLUTE floorLevel (e.g. sea level), so carving can't go below floorLevel. floorFade softens
                 // the band above it. Per-voxel (the fade below), so it clamps only the bottom — not the whole column.
                 float floorY = ProfileFloorY(effectiveH, profFlD, profFlLvl);
-                bool dumpCol = Plugin._composeDumpSb != null && gx == Plugin._composeDumpVX && gz == Plugin._composeDumpVZ;
-                if (dumpCol) Plugin._composeDumpSb!.AppendLine($"# col gx={gx} gz={gz} effectiveH={effectiveH:F3} floorY={floorY:F2} profFlFade={profFlFade:F2}\nworldY,baseSDF,pathB,surfCorr,modeFloor,buf");
                 for (int cy = 0; cy < bh; cy++)
                 {
                     float worldY  = (extLo + cy) * s;
                     float baseSDF = worldY - effectiveH;
                     float combined;
-                    float dPathB = 0f, dSurf = 0f, dFloor = 0f;
                     if (compose)
                     {
                         // Path B: trilinearly upsample the iso-coarse running field ([cell*ch + cyc],
@@ -4059,7 +3883,6 @@ namespace ProceduralTerrain
                         // Smoothstep the Y blend like XZ (bfx/bfz) → C1-continuous across coarse-Y levels, killing the
                         // slope-discontinuity creases that read as horizontal terraces on steep surfaces at coarseY>1.
                         combined = lo + (hi - lo) * Mathf.SmoothStep(0f, 1f, fyc);
-                        dPathB = combined;
                         // FULL-RES SURFACE: the coarse running field rebuilt the base surface from per-CELL heights
                         // (_composeHCell), bilinearly upsampled → XZ facets/terraces on smooth surfaces (calderas).
                         // Shift the whole column so its base surface lands at the EXACT per-column composed height
@@ -4067,12 +3890,10 @@ namespace ProceduralTerrain
                         // This is the general version of the surface-anchored baselineCorr — kills surface terracing
                         // even when 3D modes share the zone (so heightmap features stay smooth under blobs/tunnels).
                         combined += SurfaceCorr(BL(_composeHCell!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz), effectiveH);
-                        dSurf = combined;
                         // PER-MODE floor, applied PER COLUMN: bilinear the per-cell floor Y and intersect the carve with
                         // the half-space above it. Smooth (no coarse-cell terraces) because the floor height is BL'd per
                         // column, matching how the surface is evaluated. Inactive cells carry NoModeFloor → no clamp.
                         combined = ModeFloorClamp(combined, worldY, BL(_composeModeFloorY!, col.b200, col.b210, col.b201, col.b211, col.bfx, col.bfz));
-                        dFloor = combined;
                     }
                     else
                     {
@@ -4088,7 +3909,6 @@ namespace ProceduralTerrain
                                    : locFac;
                     float bufVal = FinalVoxel(baseSDF, combined, worldY, floorY, profFlFade, riverSuppress, riverDomeTop, locFacV);
                     buf[(cx * bh + cy) * bw + cz] = bufVal;
-                    if (dumpCol) Plugin._composeDumpSb!.AppendLine($"{worldY:F0},{baseSDF:F3},{dPathB:F3},{dSurf:F3},{dFloor:F3},{bufVal:F3}");
                 }
             }
         }

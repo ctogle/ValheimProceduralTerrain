@@ -992,12 +992,6 @@ namespace ProceduralTerrain
         [ThreadStatic] internal static int _eikModeOverride;   // pt_eiktest: 1 = permode, 2 = lazy, 3 = end
         internal static int EikMode => _eikModeOverride == 0 ? _eikonalMode : _eikModeOverride - 1;
         internal static bool EikLazy => EikMode != 0;
-        [ThreadStatic] internal static bool _captureField;     // pt_eiktest: copy the post-blur field sign + setup timing
-        [ThreadStatic] internal static bool[]? _capSolid;
-        [ThreadStatic] internal static float[]? _capField;          // pt_nbrcheck: full post-blur field
-        [ThreadStatic] internal static bool _noNbrReuse, _lastCarveNbReused, _nbrEarlyReuse, _nbrFillOnly;   // pt_nbrcheck: force/observe neighbour-field reuse
-        [ThreadStatic] internal static int _capBw, _capBh, _capEikRuns, _capEikRunsAtCap;
-        [ThreadStatic] internal static double _capSetupMs, _capEikMs;
         internal static bool  _eikonal             = false;   // Path B: redistance the running field to true distance after each mode. OFF by default — current modes read zero-crossing elevation/normal (don't need |grad|=1). Enable only for distance-metric modes; it's a per-mode cost that explodes at fine coarseXZ.
         internal static int   _coarseXZ            = 4;      // coarse bake cell size in voxels, XZ (4=default; higher=cheaper/blockier). The XZ resolution of the whole bake grid.
         internal static int   _coarseY             = 1;      // Path B running-field cell size in voxels, Y (1=full-res Y; higher=cheaper/less vertical detail).
@@ -1168,11 +1162,6 @@ namespace ProceduralTerrain
         // Per-cell governing PER-MODE floor Y (max across modes that set a per-mode floordepth), recorded during the
         // mode aux passes. Applied PER COLUMN (bilinear) in the compose so the floor is smooth, not coarse-cell-stepped.
         [ThreadStatic] internal static float[]? _composeModeFloorY;
-        [ThreadStatic] internal static float[]? _dbgSurfH;   // pt_bakecheck: per-column surface height the carve actually used (VanillaFill h / compose effectiveH), bw*bw, NaN=unset
-        [ThreadStatic] internal static int _dbgCellXZ, _dbgCellY;   // pt_bakecheck: the CellVox XZ/Y the compose actually ran at
-        // pt_composedump: capture per-stage compose intermediates for ONE target column (voxel gx,gz). FillPhase1 appends.
-        internal static int _composeDumpVX = int.MinValue, _composeDumpVZ = int.MinValue;
-        [ThreadStatic] internal static System.Text.StringBuilder? _composeDumpSb;
         internal const float NoModeFloor = -1e9f;
         internal static void RecordModeFloor(int cell, float floorY)
         {
@@ -2670,8 +2659,6 @@ namespace ProceduralTerrain
         }
 
         internal static bool Verbose;   // pt_verbose: per-zone diagnostic lines (off = warnings, errors, periodic summaries only)
-        internal static int _dumpZonesRemaining = 0;
-        internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
         static int _pollFrame;
         static int _reserveFrame;
