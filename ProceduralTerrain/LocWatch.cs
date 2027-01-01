@@ -43,7 +43,7 @@ namespace ProceduralTerrain
                 w.pieces.Add(new Piece { id = z.m_uid, name = n, y = y });
                 if (w.pieces.Count <= 12) sb.Append($" {n}={y - pos.y:+0.0;-0.0}{(go.GetComponent<StaticPhysics>() != null ? "(sp)" : "")}{(go.GetComponent<SnapToGround>() != null ? "(snap)" : "")}");
             }
-            Plugin.Log.LogInfo($"[PT-locwatch] spawn {w.loc} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} on {Peer} mode={mode}: {w.pieces.Count} pieces, y-centre {(w.pieces.Count > 0 ? $"{lo - pos.y:F1}..{hi - pos.y:F1}" : "-")} |{sb}");
+            if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-locwatch] spawn {w.loc} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} on {Peer} mode={mode}: {w.pieces.Count} pieces, y-centre {(w.pieces.Count > 0 ? $"{lo - pos.y:F1}..{hi - pos.y:F1}" : "-")} |{sb}");
             if (w.pieces.Count > 0) _watches.Add(w);
         }
 
@@ -63,7 +63,7 @@ namespace ProceduralTerrain
                     float y = z.GetPosition().y;
                     if (Mathf.Abs(y - p.y) > 1f) { moved++; if (moved <= 12) sb.Append($" {p.name} {p.y - w.pos.y:+0.0;-0.0}→{y - w.pos.y:+0.0;-0.0}"); }
                 }
-                Plugin.Log.LogInfo($"[PT-locwatch] moved {w.loc} ({w.pos.x:F0},{w.pos.z:F0}) after {Checks[w.step]:F0}s on {Peer}: {moved}/{w.pieces.Count} moved >1m, {gone} not found (unloaded/other peer) |{sb}");
+                if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-locwatch] moved {w.loc} ({w.pos.x:F0},{w.pos.z:F0}) after {Checks[w.step]:F0}s on {Peer}: {moved}/{w.pieces.Count} moved >1m, {gone} not found (unloaded/other peer) |{sb}");
                 if (++w.step >= Checks.Length) _watches.RemoveAt(i);
             }
         }
@@ -80,7 +80,7 @@ namespace ProceduralTerrain
                 if (p.y - g < 1f) return;   // ordinary settle; only drops worth a look
                 _fallLogs++;
                 var nv = __instance.GetComponent<ZNetView>();
-                Plugin.Log.LogInfo($"[PT-locwatch] fall {Utils.GetPrefabName(__instance.gameObject)} ({p.x:F0},{p.z:F0}) y={p.y:F1} → ground {g:F1} (composed {Plugin.LocationSurfaceY(p.x, p.z, WorldGenerator.instance):F1}) on {Peer} owner={(nv != null && nv.IsOwner())}");
+                if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-locwatch] fall {Utils.GetPrefabName(__instance.gameObject)} ({p.x:F0},{p.z:F0}) y={p.y:F1} → ground {g:F1} (composed {Plugin.LocationSurfaceY(p.x, p.z, WorldGenerator.instance):F1}) on {Peer} owner={(nv != null && nv.IsOwner())}");
             }
         }
     }

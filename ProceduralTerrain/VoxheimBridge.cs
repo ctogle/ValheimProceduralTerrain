@@ -369,7 +369,7 @@ namespace ProceduralTerrain
             // Diagnostic (groundwork lost after a building's terrain edit): every serve of a zone that has pads, and
             // every authority (headless) serve: which path, how many pad modifiers, how many columns they overrode.
             if (padMods != null || context.HeadlessBaseline != null || (conformPad && Plugin.PadModRegistry.Has(context.CenterX, context.CenterZ)))
-                Plugin.Log.LogInfo($"[PT-gwserve] zone ({ox},{oz}) centre=({context.CenterX:F1},{context.CenterZ:F1}) path={(context.HeadlessBaseline != null ? "authority" : "client")} cached={haveCache} main={System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId} padMods={(padMods != null ? padMods.Length.ToString() : "none")} overrideCols={ovCols}");
+                if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-gwserve] zone ({ox},{oz}) centre=({context.CenterX:F1},{context.CenterZ:F1}) path={(context.HeadlessBaseline != null ? "authority" : "client")} cached={haveCache} main={System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId} padMods={(padMods != null ? padMods.Length.ToString() : "none")} overrideCols={ovCols}");
             if (setMs > 2.0) Plugin.Log.LogDebug($"[PT-load] Field.Set zone ({ox},{oz}) = {setMs:F2}ms set={setCount} ({width}x{width}x{c.bh})");
             int d0 = GC.CollectionCount(0) - _gc0, d1 = GC.CollectionCount(1) - _gc1, d2 = GC.CollectionCount(2) - _gc2;
             if (d0 > 0 || d1 > 0 || d2 > 0)
@@ -405,7 +405,7 @@ namespace ProceduralTerrain
             // and whether the zone was live-carved (bake miss) vs served from the bake.
             double serveMs = carveMs + gwMs + setMs;
             if (serveMs > 6.0)
-                Plugin.Log.LogInfo($"[PT-serve] zone ({ox},{oz}) = {serveMs:F1}ms  carve={carveMs:F1}[loccache={lcMs:F1} ybounds={ybMs:F1}({Plugin._ybSplit}) carve={cvMs:F1}({Plugin._carvePreSplit ?? "no bake path"})] gw={gwMs:F1} set={setMs:F1}  live={_genThisZone} src={(_genThisZone ? Plugin._lastCarveSrc : "sdfCache(prefetch)")} gc2+{d2}");
+                if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-serve] zone ({ox},{oz}) = {serveMs:F1}ms  carve={carveMs:F1}[loccache={lcMs:F1} ybounds={ybMs:F1}({Plugin._ybSplit}) carve={cvMs:F1}({Plugin._carvePreSplit ?? "no bake path"})] gw={gwMs:F1} set={setMs:F1}  live={_genThisZone} src={(_genThisZone ? Plugin._lastCarveSrc : "sdfCache(prefetch)")} gc2+{d2}");
         }
 
         // Write PT's top surface into the zone's vanilla Heightmap.m_heights so 2D consumers inherit it.

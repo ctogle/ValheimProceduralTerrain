@@ -97,7 +97,6 @@ namespace ProceduralTerrain
 
         static void WorkerLoop()
         {
-            PtAlloc.Register(PtAlloc.Cat.Prefetch);
             while (_running)
             {
                 (int ox, int oz) z;

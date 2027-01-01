@@ -16,7 +16,7 @@ namespace ProceduralTerrain
     {
         internal static void Run(Terminal.ConsoleEventArgs args)
         {
-            float radius = 300f, step = 8f;
+            float radius = 64f, step = 8f;   // composed sampling runs on the main thread: 300/8 (~5600 samples) froze the game
             if (args.Length >= 2) float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out radius);
             if (args.Length >= 3) float.TryParse(args[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out step);
             step = Mathf.Max(1f, step);

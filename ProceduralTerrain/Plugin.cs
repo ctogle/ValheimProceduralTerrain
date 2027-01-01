@@ -1459,33 +1459,6 @@ namespace ProceduralTerrain
                 DebugViz.ClearAll();
                 Log.LogInfo("[ProceduralTerrain] debug viz cleared");
             });
-            new Terminal.ConsoleCommand("pt_guardtest", "pt_guardtest — stamp this world's PT version tag to a dummy old version (0.0.0) so the NEXT load trips the world-version guard. Log out and back in to verify it holds you on the loading screen with a mismatch prompt (Yes re-stamps to current).", _ =>
-            {
-                var zs = ZoneSystem.instance;
-                if (zs == null) { Console.instance?.Print("[PT] guardtest: no ZoneSystem (load a world first)."); return; }
-                zs.SetGlobalKey("pt_ver 0.0.0");
-                Console.instance?.Print("[PT] guardtest: world tag set to v0.0.0. Log out and back in — the guard should hold you on the loading screen and prompt.");
-            });
-            new Terminal.ConsoleCommand("pt_interp", "pt_interp [tricubic|trilinear] — A/B the step>1 bake rehydration interp on the SAME bake (re-serves loaded zones)", args =>
-            {
-                if (args.Length >= 2) _bakeTrilinear = args[1].Trim().Equals("trilinear", StringComparison.OrdinalIgnoreCase);
-                else _bakeTrilinear = !_bakeTrilinear;   // no arg = toggle
-                _hotReloadPending = true;                // RecarveAll next frame → re-serve all loaded zones with the new interp
-                string msg = $"[ProceduralTerrain] bake interp = {(_bakeTrilinear ? "trilinear (C0, cheap)" : "tricubic (Catmull-Rom, smooth)")} — re-serving loaded zones.";
-                Log.LogInfo(msg); Console.instance?.Print(msg);
-            });
-            new Terminal.ConsoleCommand("pt_dump", "pt_dump — dump SDF + biome blend data for the next 9 zones processed to BepInEx/config/voxcaves_dump_*.json", _ =>
-            {
-                _dumpZonesRemaining = 9;
-                Log.LogInfo("[ProceduralTerrain] Will dump next 9 zones to voxcaves_dump_*.json");
-            });
-            new Terminal.ConsoleCommand("pt_bakecheck", "pt_bakecheck [n] — round-trip validate the next n baked zones (default 9): store each column's live SDF to crossings, hydrate it back, and report where the served surface diverges from the live surface (isolates bake store/hydrate corruption → terracing/corking). Per-zone summary in the log + per-column CSV bakecheck_<ox>_<oz>.csv. Trigger a bake (roam with rolling bake, or pt_bake) to populate.", args =>
-            {
-                int n = 9;
-                if (args.Length >= 2 && int.TryParse(args[1], out int v) && v > 0) n = v;
-                _bakeCheckRemaining = n;
-                Log.LogInfo($"[ProceduralTerrain] Will round-trip-validate the next {n} baked zone(s) → [PT-bakecheck] log + bakecheck_*.csv");
-            });
             new Terminal.ConsoleCommand("pt_probe", "pt_probe [x z] — print biome blend breakdown + profile params at world pos (default: player pos)", args =>
             {
                 try
@@ -1509,203 +1482,6 @@ namespace ProceduralTerrain
                     ProbeBlend(wx, wz, wy, wg, s);
                 }
                 catch (Exception e) { Log.LogError($"[ProceduralTerrain] probe exception: {e}"); }
-            });
-            new Terminal.ConsoleCommand("pt_fielddump", "pt_fielddump [x z] — dump the ENGINE's live voxel sbyte column at world pos → pt_fielddump.txt (diff vs bake)", args =>
-            {
-                try
-                {
-                    float wx, wz;
-                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
-                        { wx = ax; wz = az; }
-                    else
-                    {
-                        var player = Player.m_localPlayer;
-                        if (player == null) { Log.LogWarning("[PT-fielddump] no player; pass x z args."); return; }
-                        wx = player.transform.position.x; wz = player.transform.position.z;
-                    }
-
-                    var vzType = AccessTools.TypeByName("Voxheim.Unity.VoxelZone");
-                    if (vzType == null) { Log.LogWarning("[PT-fielddump] VoxelZone type not found."); return; }
-                    var sScaleFI  = vzType.GetField("s_scale", BindingFlags.NonPublic | BindingFlags.Static);
-                    var zkMethod  = vzType.GetMethod("ZoneKeyOfColumn", BindingFlags.NonPublic | BindingFlags.Static);
-                    var zonesFI   = vzType.GetField("s_zones", BindingFlags.NonPublic | BindingFlags.Static);
-                    var fieldFI   = vzType.GetField("_field", BindingFlags.NonPublic | BindingFlags.Instance);
-                    var activeFI  = vzType.GetField("_isActive", BindingFlags.NonPublic | BindingFlags.Instance);
-                    if (sScaleFI == null || zkMethod == null || zonesFI == null || fieldFI == null)
-                    { Log.LogWarning("[PT-fielddump] reflection miss (s_scale/ZoneKeyOfColumn/s_zones/_field)."); return; }
-
-                    float scale = (float)sScaleFI.GetValue(null);
-                    if (scale <= 0f) scale = 1f;
-                    int vx = Mathf.RoundToInt(wx / scale), vz = Mathf.RoundToInt(wz / scale);
-
-                    object key = zkMethod.Invoke(null, new object[] { vx, vz });
-                    var zones = zonesFI.GetValue(null) as System.Collections.IDictionary;
-                    if (zones == null || !zones.Contains(key)) { Log.LogWarning($"[PT-fielddump] no active zone for voxel ({vx},{vz}) key={key}."); return; }
-                    object zone = zones[key];
-                    bool active = activeFI == null || (bool)activeFI.GetValue(zone);
-                    object field = fieldFI.GetValue(zone);
-                    if (field == null) { Log.LogWarning("[PT-fielddump] zone has no _field."); return; }
-
-                    var getM = field.GetType().GetMethod("Get");
-                    var int3Type = getM.GetParameters()[0].ParameterType;   // Voxheim.Core.Int3
-                    var int3Ctor = int3Type.GetConstructor(new[] { typeof(int), typeof(int), typeof(int) });
-
-                    var sb = new System.Text.StringBuilder();
-                    sb.AppendLine($"# pt_fielddump @ world({wx:F1},{wz:F1}) voxel({vx},{vz}) scale={scale} zoneKey={key} active={active}");
-                    sb.AppendLine("vy,worldY,sbyte");
-                    for (int vy = -80; vy <= 180; vy++)
-                    {
-                        object int3 = int3Ctor.Invoke(new object[] { vx, vy, vz });
-                        sbyte val = (sbyte)getM.Invoke(field, new[] { int3 });
-                        sb.AppendLine($"{vy},{vy * scale:F2},{val}");
-                    }
-                    System.IO.Directory.CreateDirectory(PTConfigDir);
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_fielddump.txt"), sb.ToString());
-                    Log.LogWarning($"[PT-fielddump] wrote pt_fielddump.txt — engine voxel column ({vx},{vz}), scale={scale}, zone active={active}.");
-                }
-                catch (Exception e) { Log.LogError($"[PT-fielddump] exception: {e}"); }
-            });
-            new Terminal.ConsoleCommand("pt_isoprobe", "pt_isoprobe [x z] — eval the REAL isotropic_formation field at sub-voxel Y for one column → pt_isoprobe.txt (artifact-vs-geometry test)", args =>
-            {
-                try
-                {
-                    var wg = WorldGenerator.instance;
-                    if (wg == null || _noisePool == null) { Log.LogWarning("[PT-isoprobe] not ready."); return; }
-                    float s = _scale is { } sv && sv > 0f ? sv : 1f;
-                    float wx, wz;
-                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
-                        { wx = ax; wz = az; }
-                    else
-                    {
-                        var player = Player.m_localPlayer;
-                        if (player == null) { Log.LogWarning("[PT-isoprobe] no player; pass x z args."); return; }
-                        wx = player.transform.position.x; wz = player.transform.position.z;
-                    }
-
-                    var P = BlendedModeParams("isotropic_formation", wx, wz, wg, s);
-                    if (P == null || P.Length < 20) { Log.LogWarning("[PT-isoprobe] isotropic_formation not active here (or param mismatch)."); return; }
-
-                    // The formation's own column evaluation (IsotropicFormation.Prepare + Field), at the blended params.
-                    var isoMode = System.Linq.Enumerable.OfType<IsotropicFormation>(_pipeline).FirstOrDefault();
-                    float blurR = isoMode?.GradBlurRadius ?? 128f;
-                    IsotropicFormation.Column ColAt(float cx, float cz) => IsotropicFormation.Prepare(P, cx, cz, wg, blurR);
-                    var col0 = ColAt(wx, wz);
-                    float addh = col0.addh, lamp = col0.lamp;
-                    float amp = P[0], freq = P[1], warpAmp = P[2], vscale = P[4], twist = P[6], flare = P[11];
-                    float Eval(float wy) => IsotropicFormation.Field(col0, wy);
-                    var sb = new System.Text.StringBuilder();
-                    sb.AppendLine($"# pt_isoprobe @ world({wx:F1},{wz:F1}) addh={addh:F3} lamp={lamp:F3} amp={amp:F2} vscale={vscale:F2} freq={freq:G4} warpamp={warpAmp:F0} flare={flare:F2} twist={twist:G3} (isInt=1 rows should match bakeslice)");
-                    sb.AppendLine("wy,v,isInt");
-                    float yLo = addh - 12f, yHi = addh + 22f, step = 0.05f * s;
-                    for (float wy = yLo; wy <= yHi; wy += step)
-                    {
-                        bool isInt = Math.Abs(wy / s - Math.Round(wy / s)) < 1e-3;
-                        sb.AppendLine($"{wy:F3},{Eval(wy):F4},{(isInt ? 1 : 0)}");
-                    }
-                    System.IO.Directory.CreateDirectory(PTConfigDir);
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_isoprobe.txt"), sb.ToString());
-
-                    // ── ROW SCAN + GRADIENT-NORMALIZATION PROTOTYPE ─────────────────────────────────────────────
-                    // Field(wx,wz,wy): the full isoform field at ANY point (recomputes warp/addh/lamp/ts per call), so
-                    // we can take a real 3D gradient by finite differences. Per column we compare three top crossings:
-                    //   topCont  = continuous (0.05-voxel) scan                     — the true smooth surface
-                    //   topInt   = 1-voxel linear-interp crossing of v              — today's STEPPED result
-                    //   topNorm  = 1-voxel linear-interp crossing of v/|∇v|         — the gradient-normalization FIX
-                    // If topNorm tracks topCont (smooth) while topInt steps → normalizing isoform toward |∇|=1 fixes it.
-                    float Field(float fwx, float fwz, float fwy) => IsotropicFormation.Field(ColAt(fwx, fwz), fwy);
-                    // v / |∇v| (central differences, hd=0.5 voxel) — locally unit-slope, same zero set.
-                    const float HD = 0.5f;
-                    float FieldNorm(float nwx, float nwz, float nwy)
-                    {
-                        float v0 = Field(nwx, nwz, nwy);
-                        float gx = (Field(nwx + HD, nwz, nwy) - Field(nwx - HD, nwz, nwy)) / (2f * HD);
-                        float gy = (Field(nwx, nwz, nwy + HD) - Field(nwx, nwz, nwy - HD)) / (2f * HD);
-                        float gz = (Field(nwx, nwz + HD, nwy) - Field(nwx, nwz - HD, nwy)) / (2f * HD);
-                        float gmag = Mathf.Sqrt(gx * gx + gy * gy + gz * gz);
-                        return v0 / Mathf.Max(gmag, 1e-4f);
-                    }
-                    float TopCross(System.Func<float, float> fld, float cwx, float cwz, float caddh, float stepY)
-                    {
-                        float cyLo = caddh - 14f, cyHi = caddh + 24f;
-                        float startY = (stepY >= 1f) ? (float)Math.Round(cyHi) : cyHi;
-                        float pw = startY, pv = fld(startY);
-                        for (float wy = startY - stepY; wy >= cyLo; wy -= stepY)
-                        {
-                            float vv = fld(wy);
-                            if ((vv < 0f) != (pv < 0f)) { float t = pv / (pv - vv); return pw + t * (wy - pw); }
-                            pw = wy; pv = vv;
-                        }
-                        return float.NaN;
-                    }
-                    var rsb = new System.Text.StringBuilder();
-                    rsb.AppendLine($"# pt_isoprobe_row @ world({wx:F1},{wz:F1}) +X, 64 cols | topCont=continuous topInt=1voxel-raw topNorm=1voxel-of-(v/|grad v|)");
-                    rsb.AppendLine("col,wx,topCont,topInt,topNorm,dInt,dNorm");
-                    for (int col = 0; col < 64; col++)
-                    {
-                        float cwx = wx + col * s;
-                        float caddh = ColAt(cwx, wz).addh;   // Y scan window only
-                        float topCont = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, 0.05f * s);
-                        float topInt  = TopCross(wy => Field(cwx, wz, wy), cwx, wz, caddh, s);
-                        float topNorm = TopCross(wy => FieldNorm(cwx, wz, wy), cwx, wz, caddh, s);
-                        string dI = (float.IsNaN(topCont) || float.IsNaN(topInt))  ? "" : (topInt  - topCont).ToString("F3");
-                        string dN = (float.IsNaN(topCont) || float.IsNaN(topNorm)) ? "" : (topNorm - topCont).ToString("F3");
-                        rsb.AppendLine($"{col},{cwx:F1},{(float.IsNaN(topCont)?"":topCont.ToString("F3"))},{(float.IsNaN(topInt)?"":topInt.ToString("F3"))},{(float.IsNaN(topNorm)?"":topNorm.ToString("F3"))},{dI},{dN}");
-                    }
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_isoprobe_row.txt"), rsb.ToString());
-                    Log.LogWarning($"[PT-isoprobe] wrote pt_isoprobe.txt + pt_isoprobe_row.txt (topCont/topInt/topNorm) — addh={addh:F2}, lamp={lamp:F2}.");
-                }
-                catch (Exception e) { Log.LogError($"[PT-isoprobe] exception: {e}"); }
-            });
-            new Terminal.ConsoleCommand("pt_composedump", "pt_composedump [x z] — carve the zone full-res and dump per-stage compose intermediates for that column → pt_composedump.txt", args =>
-            {
-                try
-                {
-                    var wg = WorldGenerator.instance;
-                    if (wg == null) { Log.LogWarning("[PT-composedump] WorldGenerator not ready."); return; }
-                    float s = _scale is { } sv && sv > 0f ? sv : 1f;
-                    float wx, wz;
-                    if (args.Length >= 3 && float.TryParse(args[1], out float ax) && float.TryParse(args[2], out float az))
-                        { wx = ax; wz = az; }
-                    else
-                    {
-                        var player = Player.m_localPlayer;
-                        if (player == null) { Log.LogWarning("[PT-composedump] no player; pass x z args."); return; }
-                        wx = player.transform.position.x; wz = player.transform.position.z;
-                    }
-                    int vx = Mathf.RoundToInt(wx / s), vz = Mathf.RoundToInt(wz / s);
-                    var (ox, oz) = ZoneOriginFromWorld(wx, wz, s);
-
-                    _composeDumpVX = vx; _composeDumpVZ = vz;
-                    _composeDumpSb = new System.Text.StringBuilder();
-                    _composeDumpSb.AppendLine($"# pt_composedump @ world({wx:F1},{wz:F1}) voxel({vx},{vz}) zone({ox},{oz}) s={s}");
-                    try
-                    {
-                        RollingCarveBlock(ox, oz, out _, out _);   // full-res (bakeCoarse) carve on this thread → FillPhase1 dumps the target column
-                    }
-                    finally
-                    {
-                        var sb = _composeDumpSb; _composeDumpSb = null; _composeDumpVX = int.MinValue; _composeDumpVZ = int.MinValue;
-                        System.IO.Directory.CreateDirectory(PTConfigDir);
-                        System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_composedump.txt"), sb?.ToString() ?? "");
-                        Log.LogWarning($"[PT-composedump] wrote pt_composedump.txt — voxel({vx},{vz}) zone({ox},{oz}), {((sb?.Length ?? 0) > 80 ? "captured" : "EMPTY — column not in carved zone?")}.");
-
-                        // HEIGHTMAP ROW: effectiveH (GroundHeight = vanilla + canvas/caldera) across 64 cols in +X at the
-                        // probe Z. Terracing in the heightmap mode (e.g. caldera bakeres=6) shows here as stepped Δh.
-                        var hrow = new System.Text.StringBuilder();
-                        hrow.AppendLine($"# pt_composedump_hrow @ world({wx:F1},{wz:F1}) +X, 64 cols, effectiveH (GroundHeight)");
-                        hrow.AppendLine("col,wx,effectiveH,dH");
-                        float prevH = float.NaN;
-                        for (int col = 0; col < 64; col++)
-                        {
-                            float cwx = wx + col * s;
-                            float h = GroundHeight(cwx, wz, wg);
-                            hrow.AppendLine($"{col},{cwx:F1},{h:F3},{(float.IsNaN(prevH) ? "" : (h - prevH).ToString("F3"))}");
-                            prevH = h;
-                        }
-                        System.IO.File.WriteAllText(System.IO.Path.Combine(PTConfigDir, "pt_composedump_hrow.txt"), hrow.ToString());
-                    }
-                }
-                catch (Exception e) { Log.LogError($"[PT-composedump] exception: {e}"); }
             });
             new Terminal.ConsoleCommand("pt_noisemap", "pt_noisemap [radius] — write diagnostic PNG images to BepInEx/config folder", args =>
             {
@@ -2047,34 +1823,6 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] voronoi: {e}"); }
             });
-            new Terminal.ConsoleCommand("pt_atriums", "pt_atriums [radius] [mergeRadius] — list the nearest atrium (merge-junction) world coords + surface height using the live corridorGraph cfg, so you can navigate to one. Prints a map ping for the nearest.", args =>
-            {
-                try
-                {
-                    var player = Player.m_localPlayer; var wg = WorldGenerator.instance;
-                    if (player == null || wg == null) { Log.LogWarning("[PT] atriums: no player/worldgen."); return; }
-                    float range = 4000f; if (args.Length >= 2 && float.TryParse(args[1], out float r)) range = r;
-                    float merge = 300f;  if (args.Length >= 3 && float.TryParse(args[2], out float mg)) merge = mg;
-                    float minClr = 28f + Math.Max(_corridorClearance, 20f);   // matches the sewer carve's dome clearance
-                    var net = LocationVoronoi.GetNetwork(_corridorSteiner, _corridorClearance, 0.6f, merge, minClr, 18f, 30f, 600f, AtriumBiomeMask(), AtriumModeIndex());   // only atrium-carving biomes
-                    if (net == null) { Log.LogWarning("[PT] atriums: locations not ready (explore/generate first)."); return; }
-                    var sites = new List<LocationVoronoi.Atrium>(net.Atriums);
-                    var pp2 = new Vector2(player.transform.position.x, player.transform.position.z);
-                    sites.Sort((a, b) => (a.Pos - pp2).sqrMagnitude.CompareTo((b.Pos - pp2).sqrMagnitude));
-                    var sb = new System.Text.StringBuilder(); int shown = 0;
-                    foreach (var atr in sites)
-                    {
-                        var apos = atr.Pos;
-                        float d = Vector2.Distance(apos, pp2); if (d > range) break;
-                        float sh = ComposedSurfaceSample(apos.x, apos.y, wg);
-                        sb.AppendLine($"  ({apos.x:F0}, {apos.y:F0})  surfH={sh:F0}  conv={atr.Conv}  links={atr.Links?.Length ?? 0}  dist={d:F0}m");
-                        if (++shown >= 15) break;
-                    }
-                    var msg = $"[PT] {shown} nearest atriums (merge {merge:F0}, within {range:F0}m):\n{sb}  NETWORK FUNNEL: {LocationVoronoi._netBuildStats}";
-                    Log.LogInfo(msg); Console.instance?.Print(msg);
-                }
-                catch (Exception e) { Log.LogError($"[PT] atriums: {e}"); }
-            });
             new Terminal.ConsoleCommand("pt_gotocaldera", "pt_gotocaldera — teleport to the nearest caldera centre, using the LIVE caldera_rim mode params (same source as the debug overlay, so it lands on a real ring).", args =>
             {
                 try
@@ -2169,32 +1917,6 @@ namespace ProceduralTerrain
                 catch (Exception e) { Log.LogError($"[PT] gotoloc: {e}"); }
             });
 
-            new Terminal.ConsoleCommand("pt_dumplocs", "pt_dumplocs [radius] — write location sites (worldX,worldZ,protectRadius CSV) around the player to BepInEx/config/ProceduralTerrain/pt_locs.csv (for offline canal-path prototyping)", args =>
-            {
-                try
-                {
-                    var player = Player.m_localPlayer;
-                    if (player == null) { Log.LogWarning("[PT] dumplocs: no player."); return; }
-                    var pos = player.transform.position;
-                    float cx = pos.x, cz = pos.z, range = 1000f;
-                    if (args.Length >= 2 && float.TryParse(args[1], out float r)) range = r;
-                    var sb = new System.Text.StringBuilder();
-                    sb.AppendLine("# worldX,worldZ,protectRadius ; center=" + $"{cx:F1},{cz:F1}" + " range=" + range.ToString("F0") + " fade=" + "10");
-                    int n = 0; float imgR = range * 1.5f + 500f;
-                    foreach (var loc in _locationPositions)
-                    {
-                        float dx = loc.pos.x - cx, dz = loc.pos.y - cz;
-                        if (dx * dx + dz * dz >= imgR * imgR) continue;
-                        float pr = LocProtectRadius(loc.pos, loc.extR);
-                        sb.AppendLine($"{loc.pos.x:F2},{loc.pos.y:F2},{pr:F2}"); n++;
-                    }
-                    string dir = System.IO.Path.GetDirectoryName(ConfigPath)!;
-                    System.IO.File.WriteAllText(System.IO.Path.Combine(dir, "pt_locs.csv"), sb.ToString());
-                    var msg = $"[PT] dumplocs: wrote {n} site(s) to {dir}\\pt_locs.csv (center {cx:F0},{cz:F0})";
-                    Log.LogInfo(msg); Console.instance?.Print(msg);
-                }
-                catch (Exception e) { Log.LogError($"[PT] dumplocs exception: {e}"); }
-            });
             new Terminal.ConsoleCommand("pt_dumpprefabs", "pt_dumpprefabs — write every ZNetScene prefab name (sorted) to BepInEx/config/ProceduralTerrain/prefab_names.txt", _ =>
             {
                 try
@@ -2213,54 +1935,6 @@ namespace ProceduralTerrain
                     Log.LogInfo(msg); Console.instance?.Print(msg);
                 }
                 catch (Exception e) { Log.LogError($"[PT] dumpprefabs: {e}"); }
-            });
-            new Terminal.ConsoleCommand("pt_lightfield", "pt_lightfield [radius] — draw a cyan marker at every ivy LIGHT SEED (sky-opening: shaft/breach, a local depression) around you. These are the only spots light enters; ivy is allowed within lightrange of them. If markers appear in dark roofed spots, the seed detection is wrong. pt_viz_clear wipes.", args =>
-            {
-                try
-                {
-                    var player = Player.m_localPlayer; if (player == null) { Console.instance?.Print("[PT] lightfield: no player."); return; }
-                    float radius = 64f; if (args.Length >= 2 && float.TryParse(args[1], out float r)) radius = r;
-                    DebugViz.Enabled = true;                           // force the overlay on — else the renderer early-returns and the markers never draw (debugViz=false in cfg)
-                    if (DebugViz.Radius > 0f && DebugViz.Radius < radius) DebugViz.Radius = radius;   // don't let the camera-radius cull hide markers inside the requested range
-                    DrawLightSeeds(player.transform.position, radius);
-                }
-                catch (Exception e) { Log.LogError($"[PT] lightfield: {e}"); }
-            });
-            new Terminal.ConsoleCommand("pt_rendercount", "pt_rendercount [radius] — renderers within radius (default 64) of you, grouped by prefab: count, visible, triangles, networked. Top 12 by triangles + totals. One-shot, for cost questions (e.g. how much of the plains is ivy).", args =>
-            {
-                try
-                {
-                    var player = Player.m_localPlayer; if (player == null) { Console.instance?.Print("[PT] rendercount: no player."); return; }
-                    float radius = 64f; if (args.Length >= 2 && float.TryParse(args[1], out float r)) radius = r;
-                    Vector3 c = player.transform.position; float r2 = radius * radius;
-                    var groups = new Dictionary<string, (int n, int vis, long tris, int net)>();
-                    int totN = 0, totVis = 0; long totTris = 0;
-                    foreach (var rend in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsSortMode.None))
-                    {
-                        if (!rend.enabled || (rend.transform.position - c).sqrMagnitude > r2) continue;
-                        long tris = 0;
-                        if (rend is MeshRenderer) { var mf = rend.GetComponent<MeshFilter>(); var m = mf != null ? mf.sharedMesh : null; if (m != null) for (int si = 0; si < m.subMeshCount; si++) tris += (long)m.GetIndexCount(si) / 3; }
-                        else if (rend is SkinnedMeshRenderer smr && smr.sharedMesh != null) for (int si = 0; si < smr.sharedMesh.subMeshCount; si++) tris += (long)smr.sharedMesh.GetIndexCount(si) / 3;
-                        var root = rend.transform.root.gameObject;
-                        string key = Utils.GetPrefabName(root);
-                        groups.TryGetValue(key, out var g);
-                        g.n++; if (rend.isVisible) g.vis++; g.tris += tris; if (root.GetComponent<ZNetView>() != null) g.net++;
-                        groups[key] = g;
-                        totN++; if (rend.isVisible) totVis++; totTris += tris;
-                    }
-                    var sorted = new List<KeyValuePair<string, (int n, int vis, long tris, int net)>>(groups);
-                    sorted.Sort((a, b) => b.Value.tris.CompareTo(a.Value.tris));
-                    var sb = new System.Text.StringBuilder($"[PT-rendercount] radius {radius:F0} m: {totN} renderers ({totVis} visible), {totTris / 1000}k tris, {groups.Count} prefabs");
-                    for (int i = 0; i < Math.Min(12, sorted.Count); i++)
-                    {
-                        var (n, vis, tris, net) = sorted[i].Value;
-                        sb.Append($"\n  {sorted[i].Key}: {n} renderers ({vis} visible, {net} networked), {tris / 1000}k tris ({100.0 * tris / Math.Max(totTris, 1):F0}%)");
-                    }
-                    if (groups.TryGetValue("vines", out var v) && sorted.FindIndex(p => p.Key == "vines") >= 12)
-                        sb.Append($"\n  vines: {v.n} renderers ({v.vis} visible, {v.net} networked), {v.tris / 1000}k tris ({100.0 * v.tris / Math.Max(totTris, 1):F0}%)");
-                    Log.LogInfo(sb.ToString()); Console.instance?.Print(sb.ToString());
-                }
-                catch (Exception e) { Log.LogError($"[PT] rendercount: {e}"); }
             });
             new Terminal.ConsoleCommand("pt_caldera","pt_caldera [spacing] [radmax] [radmin] [wiggle] — overlay the ACTUAL nearest seeded AshLands caldera (the real SitesNear site + its real PolylinesNear loop the carve stamps teeth along): red centre line, the green loop polyline, and the per-step tooth centres. Also reports the loop's height vs sea level. Defaults match the caldera_rim profile 1500/200/100/0.12. pt_viz_clear wipes.", args =>
             {
@@ -2487,39 +2161,13 @@ namespace ProceduralTerrain
                 }
                 catch (Exception e) { Log.LogError($"[PT] vegdump: {e}"); }
             });
-            new Terminal.ConsoleCommand("pt_eiktest", "pt_eiktest [n=3] [x z] — carve an n×n block of zones (around the player or world x z) at full bake res with eikonalmode permode vs lazy vs end; compares the fields + timings, background thread; results in the log as [PT-eiktest]", args =>
-            {
-                int n = args.Length >= 2 && int.TryParse(args[1], out var nn) ? Mathf.Clamp(nn, 1, 7) : 3;
-                Vector3 p = Player.m_localPlayer != null ? Player.m_localPlayer.transform.position : Vector3.zero;
-                if (args.Length >= 4 && float.TryParse(args[2], out var ax) && float.TryParse(args[3], out var az)) p = new Vector3(ax, 0, az);
-                var (cox, coz) = ZoneOriginFromWorld(p.x, p.z, ActiveScale());
-                args.Context?.AddString($"[PT] eikonal test: {n}x{n} zones around ({cox},{coz}) — running in background, see log [PT-eiktest]");
-                new System.Threading.Thread(() => EikTestRun(cox, coz, n)) { IsBackground = true, Name = "PTEikTest" }.Start();
-            });
-            new Terminal.ConsoleCommand("pt_nbrcheck", "pt_nbrcheck [n=1] [x z] — prove neighbour-field reuse is exact: carve each zone via the neighbour path (skips setup+fill) and fresh, compare the fields; background thread; results as [PT-nbrcheck]", args =>
-            {
-                int n = args.Length >= 2 && int.TryParse(args[1], out var nn) ? Mathf.Clamp(nn, 1, 7) : 1;
-                Vector3 p = Player.m_localPlayer != null ? Player.m_localPlayer.transform.position : Vector3.zero;
-                if (args.Length >= 4 && float.TryParse(args[2], out var ax) && float.TryParse(args[3], out var az)) p = new Vector3(ax, 0, az);
-                var (cox, coz) = ZoneOriginFromWorld(p.x, p.z, ActiveScale());
-                args.Context?.AddString($"[PT] neighbour-reuse check: {n}x{n} zones around ({cox},{coz}) — background, see log [PT-nbrcheck]");
-                new System.Threading.Thread(() => NbrCheckRun(cox, coz, n)) { IsBackground = true, Name = "PTNbrCheck" }.Start();
-            });
-            new Terminal.ConsoleCommand("pt_frameprof", "pt_frameprof [seconds=10] — split frame time into phases and time every MonoBehaviour Update by mod; results in the log", args =>
-            {
-                float sec = 10f;
-                if (args.Length >= 2) float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out sec);
-                FrameProf.Start(Mathf.Clamp(sec, 2f, 120f), args.Context);
-            });
-            new Terminal.ConsoleCommand("pt_grassspread", "pt_grassspread [on|off] — rebuild grass reset by ResetGrass one patch per frame instead of all in one frame (default on)", args =>
-            {
-                if (args.Length >= 2) ClutterProf.Spread = args[1] == "on" || args[1] == "1" || args[1] == "true";
-                args.Context?.AddString($"[PT] grass spread = {(ClutterProf.Spread ? "on" : "off")}");
-                Log.LogInfo($"[PT-clutter] spread = {ClutterProf.Spread}");
-            });
-            new Terminal.ConsoleCommand("pt_memshared", "pt_memshared — size PT\u0027s shared caches (static fields) on a background thread; result in the log as [PT-memshared]", args => SharedMeter.Start("command"));
             new Terminal.ConsoleCommand("pt_padprobe", "pt_padprobe [radius=40] — nearest location saved vs current y, each flatten modifier\u0027s target vs our pad vs the shown surface, nearby objects\u0027 y vs surface; results in the log", args => PadProbe.Run(args.Args));
-            new Terminal.ConsoleCommand("pt_surfcmp", "pt_surfcmp [radius=300] [step=8] — composed surface vs bake top surface (per biome) + nearby locations' Y vs each surface; results in the log", args => SurfaceCompare.Run(args));
+            new Terminal.ConsoleCommand("pt_surfcmp", "pt_surfcmp [radius=64] [step=8] — composed surface vs bake top surface (per biome) + nearby locations' Y vs each surface; results in the log", args => SurfaceCompare.Run(args));
+            new Terminal.ConsoleCommand("pt_verbose", "pt_verbose [on|off] — per-zone diagnostic log lines (gwserve, serve, phases, pocket, surfnode, padreg, locreach, locwatch, locplace); default off", args =>
+            {
+                if (args.Length >= 2) Verbose = args[1] != "off";
+                args.Context?.AddString($"[PT] verbose = {(Verbose ? "on" : "off")}");
+            });
             new Terminal.ConsoleCommand("pt_padskipbuild", "pt_padskipbuild [on|off] — EVALUATION: skip the discarded vanilla heightmap build inside pad capture (default on)", args =>
             {
                 if (args.Length >= 2) PadModRegistry.SkipBuild = args[1] != "off";
@@ -2676,57 +2324,6 @@ namespace ProceduralTerrain
                     try { bool mod = RollingCarveBlock(ox, oz, out var blk, out _); if (blk != null) System.Buffers.ArrayPool<byte>.Shared.Return(blk); sw.Stop(); Log.LogWarning($"[PT-carvezone] DONE zone ({ox},{oz}) in {sw.ElapsedMilliseconds}ms (modified={mod})"); }
                     catch (Exception e) { sw.Stop(); Log.LogError($"[PT-carvezone] zone ({ox},{oz}) threw after {sw.ElapsedMilliseconds}ms: {e.GetType().Name}: {e.Message}\n{e.StackTrace}"); }
                 });
-            });
-            new Terminal.ConsoleCommand("pt_rangediff", "pt_rangediff [radius_m=200] — for loaded zones near you, carve each twice at the same resolution: on the OLD live range (PT bounds ∪ Voxheim scan) and on PT's canonical range. Logs voxels that flip solid↔air = artifacts the range mismatch caused.", args =>
-            {
-                var pl = Player.m_localPlayer; var wg = WorldGenerator.instance;
-                if (pl == null || wg == null || _scale == null) { args.Context?.AddString("[PT] no player/worldgen yet."); return; }
-                float rad = args.Length > 1 && float.TryParse(args[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float rr) ? rr : 200f;
-                float s = _scale.Value; var pp = pl.transform.position;
-                int zones = 0, widened = 0, flipZones = 0; long flipsTot = 0;
-                foreach (var kv in _voxScan.ToArray())
-                {
-                    int ox = kv.Key.Item1, oz = kv.Key.Item2;
-                    float cx = (ox + 32) * s, cz = (oz + 32) * s;
-                    if ((cx - pp.x) * (cx - pp.x) + (cz - pp.z) * (cz - pp.z) > rad * rad) continue;
-                    var (ptLo, ptHi) = ComputeYBoundsPublic(ox, oz, 64, s, wg);
-                    int uLo = Math.Min(ptLo, kv.Value.lo), uHi = Math.Max(ptHi, kv.Value.hi);
-                    zones++;
-                    if (uLo == ptLo && uHi == ptHi) continue;   // Voxheim's scan inside PT's range → old path was identical
-                    widened++;
-                    string key = $"{ox},{oz}";
-                    _sdfCache.TryGetValue(key, out var saved);
-                    ZoneField A = null, B = null;
-                    try
-                    {
-                        _forceFreshCarve = true;
-                        _forceRangeOverride = true;  Carve(null, ox, oz, 64, uLo, uHi, s); _sdfCache.TryGetValue(key, out A);
-                        _forceRangeOverride = false; Carve(null, ox, oz, 64, ptLo, ptHi, s); _sdfCache.TryGetValue(key, out B);
-                    }
-                    finally { _forceFreshCarve = false; _forceRangeOverride = false; if (saved != null) _sdfCache[key] = saved; else _sdfCache.TryRemove(key, out _); }
-                    if (A == null || B == null) continue;
-                    // value with the serve continuation: below range = solid, above = air, inside range off the run = air (no floor rule)
-                    sbyte V(ZoneField f, int col, int wy)
-                    {
-                        int cy = wy - f.extLo;
-                        if (cy < 0) return -127; if (cy >= f.bh) return 127;
-                        int st = f.colStart[col], ln = f.colLen[col];
-                        return (ln > 0 && cy >= st && cy < st + ln) ? f.band[f.colOff[col] + cy - st] : (sbyte)127;
-                    }
-                    int lo = Math.Min(A.extLo, B.extLo), hi = Math.Max(A.extLo + A.bh, B.extLo + B.bh);
-                    int flips = 0, cols = 0, yMin = int.MaxValue, yMax = int.MinValue;
-                    for (int col = 0; col < 64 * 64; col++)
-                    {
-                        bool any = false;
-                        for (int wy = lo; wy < hi; wy++)
-                            if ((V(A, col, wy) < 0) != (V(B, col, wy) < 0)) { flips++; any = true; if (wy < yMin) yMin = wy; if (wy > yMax) yMax = wy; }
-                        if (any) cols++;
-                    }
-                    if (flips > 0) { flipZones++; flipsTot += flips; }
-                    Log.LogInfo($"[PT-rangediff] zone({ox},{oz}) pt=[{ptLo},{ptHi}] vox=[{kv.Value.lo},{kv.Value.hi}] extA=[{A.extLo},{A.extLo + A.bh - 1}] extB=[{B.extLo},{B.extLo + B.bh - 1}] flips={flips} cols={cols}" + (flips > 0 ? $" y=[{yMin},{yMax}] (world {yMin * s:F0}..{yMax * s:F0}m)" : ""));
-                }
-                string msg = $"[PT-rangediff] {zones} zone(s) within {rad:F0}m; {widened} had Voxheim's scan outside PT's range; {flipZones} of those changed solid/air ({flipsTot} voxels). Details in the log.";
-                Log.LogInfo(msg); args.Context?.AddString(msg);
             });
             new Terminal.ConsoleCommand("pt_download", "pt_download — pull the server's bake for this world and merge it into your local bake (opt-in; the transfer is slow for big bakes). No-op on the host/server. Rolling bake fills the rest as you roam.", args =>
             {
@@ -2934,40 +2531,6 @@ namespace ProceduralTerrain
                 }
             },
             optionsFetcher: () => new List<string> { "server" });
-            new Terminal.ConsoleCommand("pt_linedump", "pt_linedump [len] [step] — walk the player's facing line and dump the REAL carved surface + all field crossings (relief floor, caves) per column to pt_linedump.csv, for terrace diagnosis", args =>
-            {
-                try
-                {
-                    var player = Player.m_localPlayer; if (player == null) { Log.LogWarning("[PT] linedump: no player."); return; }
-                    float len = 40f; if (args.Length >= 2 && float.TryParse(args[1], out float l)) len = l;
-                    float step = 0.25f; if (args.Length >= 3 && float.TryParse(args[2], out float st)) step = Mathf.Max(0.05f, st);
-                    var p = player.transform.position;
-                    var fwd = player.transform.forward; fwd.y = 0f;
-                    if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
-                    fwd = fwd.normalized;
-                    var wg = WorldGenerator.instance;
-                    var sb = new System.Text.StringBuilder("dist,wx,wz,vanillaH,surfH,crossings(top..bottom)\n");
-                    int n = Mathf.Max(1, Mathf.RoundToInt(len / step));
-                    for (int i = 0; i <= n; i++)
-                    {
-                        float d = i * step;
-                        float wx = p.x + fwd.x * d, wz = p.z + fwd.z * d;
-                        float vh = wg != null ? GroundHeight(wx, wz, wg) : 0f;
-                        float sh = TrySampleSurfaceY(wx, wz, out float s0) ? s0 : float.NaN;
-                        var cr = DecodeColumnCrossings(wx, wz);
-                        cr.Sort((a, b) => b.CompareTo(a));   // top first
-                        sb.Append($"{d:F2},{wx:F2},{wz:F2},{vh:F3},{sh:F3}");
-                        foreach (var c in cr) sb.Append($",{c:F3}");
-                        sb.Append('\n');
-                    }
-                    string dir = System.IO.Path.GetDirectoryName(ConfigPath)!;
-                    string path = System.IO.Path.Combine(dir, "pt_linedump.csv");
-                    System.IO.File.WriteAllText(path, sb.ToString());
-                    var msg = $"[PT] linedump: {n + 1} samples over {len:F0}m from ({p.x:F0},{p.z:F0}) dir ({fwd.x:F2},{fwd.z:F2}) → {path}";
-                    Log.LogInfo(msg); Console.instance?.Print(msg);
-                }
-                catch (Exception e) { Log.LogError($"[PT] linedump: {e}"); }
-            });
             new Terminal.ConsoleCommand("pt_loc_probe", "pt_loc_probe [x z] — print nearby locations and location protection factor at world pos (default: player pos)", args =>
             {
                 float wx, wz;
@@ -3106,6 +2669,7 @@ namespace ProceduralTerrain
             Log.LogInfo("[ProceduralTerrain] PTGenerator registered with Voxheim.");
         }
 
+        internal static bool Verbose;   // pt_verbose: per-zone diagnostic lines (off = warnings, errors, periodic summaries only)
         internal static int _dumpZonesRemaining = 0;
         internal static int _bakeCheckRemaining = 0;   // pt_bakecheck: round-trip-validate the next N baked zones (store→hydrate fidelity)
 
@@ -3130,9 +2694,6 @@ namespace ProceduralTerrain
 
 
             // ── Frame hitch watchdog (EVERY frame; dominator of a main-thread stall) ──────────────
-            UpdSpan.Begin(4);
-            PtAlloc.Book(ref PtAlloc.Main, ref PtAlloc.MainCpu);
-            PtAlloc.SampleHeap(); PtAlloc.MaybeLog();
             UpdSpan.Begin(5);
             {
                 long nowTs = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -3175,8 +2736,7 @@ namespace ProceduralTerrain
                 RecarveAll();
             }
             UpdSpan.Begin(8);
-            GcWatch.Tick();
-            SharedMeter.Tick();
+            GcWatch.Apply();
             UpdSpan.Begin(9);
 
 

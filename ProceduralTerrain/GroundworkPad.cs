@@ -169,13 +169,13 @@ namespace ProceduralTerrain
                     double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     _n++; _sum += ms; if (ms > _max) _max = ms;
                     _sHm += _tHm; _sFind += _tFind; _sLoc += _tLoc;
-                    if (ms > 20) Log.LogInfo($"[PT-padcap] slow capture ({p.x:F0},{p.z:F0}) {ms:F1}ms heightmap={_tHm:F1} find={_tFind:F1} locations={_tLoc:F1} other={ms - _tHm - _tFind - _tLoc:F1}");
+                    if (Verbose && ms > 20) Log.LogInfo($"[PT-padcap] slow capture ({p.x:F0},{p.z:F0}) {ms:F1}ms heightmap={_tHm:F1} find={_tFind:F1} locations={_tLoc:F1} other={ms - _tHm - _tFind - _tLoc:F1}");
                     if (_n % 50 == 0) Log.LogInfo($"[PT-padcap] {_n} captures avg={_sum / _n:F1}ms max={_max:F1}ms | avg heightmap={_sHm / _n:F1} find={_sFind / _n:F1} locations={_sLoc / _n:F1}");
                     if (!ok) return;
                     var k = k0;
                     int was = _map.TryGetValue(k, out var prev) ? prev.Length : -1;
                     _map[k] = mods;
-                    if (was != mods.Length) Log.LogInfo($"[PT-padreg] heightmap ({p.x:F0},{p.z:F0}) pad modifiers {(was < 0 ? "new" : was.ToString())} → {mods.Length}");
+                    if (Verbose && was != mods.Length) Log.LogInfo($"[PT-padreg] heightmap ({p.x:F0},{p.z:F0}) pad modifiers {(was < 0 ? "new" : was.ToString())} → {mods.Length}");
                 }
             }
         }

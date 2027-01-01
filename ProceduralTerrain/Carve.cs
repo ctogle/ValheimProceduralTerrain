@@ -460,7 +460,7 @@ namespace ProceduralTerrain
                 {
                     System.Threading.Interlocked.Increment(ref _pocketFillZones);
                     System.Threading.Interlocked.Add(ref _pocketVoxels, filled);
-                    Log.LogInfo($"[PT-pocket] zone ({ox},{oz}) filled={filled}  (cumulative: {_pocketFillZones}/{_pocketZonesTotal} zones filled, {_pocketVoxels} vox)");
+                    if (Verbose) Log.LogInfo($"[PT-pocket] zone ({ox},{oz}) filled={filled}  (cumulative: {_pocketFillZones}/{_pocketZonesTotal} zones filled, {_pocketVoxels} vox)");
                 }
             }
             _phPocket = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -591,7 +591,7 @@ namespace ProceduralTerrain
             double _pms(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
             double _ptot = _pms(_ph0, _phSparse);
             _lastCarveSrc = $"live[total={_ptot:F1} see PT-phases]";
-            if (_ptot > 5.0)
+            if (_ptot > 2000.0 || (Verbose && _ptot > 5.0))
                 (_ptot > 2000.0 || System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? (Action<object>)Log.LogInfo : Log.LogDebug)($"[PT-phases] ({ox},{oz}) cv={CellVox}x{CellVoxY}{(System.Threading.Thread.CurrentThread.ManagedThreadId == Plugin._mainThreadId ? " MAIN" : "")} setupTop=[{_setupTopStr}] setupMarks={_setupMarkSum:F1} setupUnmarked={_pms(_ph0,_phSetup) - _setupMarkSum:F1} corridorNetInSetup={_setupNetMs:F1} corridorNetTotal={_netMs:F1} {_islandSplit} fixHops={_lastFixpointHops} setup={_pms(_ph0,_phSetup):F1} fill={_pms(_phSetup,_phFill):F1} blur={_pms(_phFill,_phBlur):F1} island={_pms(_phBlur,_phIsland):F1} pocket={_pms(_phIsland,_phPocket):F1} stage={_pms(_phPocket,_phStage):F1} surf={_pms(_phStage,_phSurf):F1} sparse={_pms(_phSurf,_phSparse):F1} total={_pms(_ph0,_phSparse):F1}ms (bh={bh}) mem=[heap {GC.GetTotalMemory(false) >> 20}MB, this carve {(GC.GetTotalMemory(false) - _carveMem0) / 1048576.0:+0;-0}MB; setup {_setupMemStr}]");
 
             if (_dumpZonesRemaining > 0)
@@ -819,9 +819,9 @@ namespace ProceduralTerrain
             {
                 WarmStage($"task started {TsMs(tq, System.Diagnostics.Stopwatch.GetTimestamp()):F0}ms after queueing (thread {System.Threading.Thread.CurrentThread.ManagedThreadId})");
                 Log.LogInfo($"[PT-corridorwarm] {_warmStage}");
-                try { PtAlloc.Mark(); WarmCorridorCore(gen, noBuild: false, out _); WarmStage("done"); }
+                try { WarmCorridorCore(gen, noBuild: false, out _); WarmStage("done"); }
                 catch (Exception e) { Log.LogWarning($"[PT-corridorwarm] failed: {e}"); }
-                finally { PtAlloc.Book(ref PtAlloc.Corridor, ref PtAlloc.CorridorCpu); if (gen == _warmGen) _corridorWarmBusy = false; }
+                finally { if (gen == _warmGen) _corridorWarmBusy = false; }
             });
         }
 
@@ -2859,7 +2859,7 @@ namespace ProceduralTerrain
                             double blobMs = (System.Diagnostics.Stopwatch.GetTimestamp() - tBlob0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                             long nc = _surfComputed - sc0;
                             if (blobMs > 500.0 || System.Threading.Interlocked.Increment(ref _surfLogN) <= 20)
-                                Log.LogInfo($"[PT-surfnode] zone ({ox},{oz}) {mode.Name} cv={cvXZ}x{cvY} {blobMs:F0}ms: nodes computed={nc} " +
+                                if (Verbose) Log.LogInfo($"[PT-surfnode] zone ({ox},{oz}) {mode.Name} cv={cvXZ}x{cvY} {blobMs:F0}ms: nodes computed={nc} " +
                                     $"({((_surfTicks - st0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency / Math.Max(nc, 1)):F2}ms each) " +
                                     $"reused(in-zone)={_surfReused - sr0} cached={_surfHits - sh0} | composed {CsProfReport()}");
                         }
@@ -4471,7 +4471,7 @@ namespace ProceduralTerrain
             // peer (a dedicated server has no bake loaded and its live carve is coarse), composed is the same everywhere.
             pos.y = PlacementY(location?.m_prefabName, pos, wg, out float bury);
             const string src = "composed";
-            Plugin.Log.LogInfo($"[PT-locplace] {location?.m_prefabName} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} src={src}{(bury > 0f ? $" bury={bury:F1}" : "")}");
+            if (Plugin.Verbose) Plugin.Log.LogInfo($"[PT-locplace] {location?.m_prefabName} ({pos.x:F0},{pos.z:F0}) y={pos.y:F1} src={src}{(bury > 0f ? $" bury={bury:F1}" : "")}");
         }
 
         static void Postfix(ZoneSystem.ZoneLocation location, Vector3 pos, ZoneSystem.SpawnMode mode, List<GameObject> spawnedGhostObjects)

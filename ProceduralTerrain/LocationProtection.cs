@@ -143,7 +143,7 @@ namespace ProceduralTerrain
                     }
                 }
                 zloc.m_prefab.Release();
-                Log.LogInfo($"[PT-locreach] {zloc.m_prefabName}: loaded={loaded} terrainModifiers={nMods} reach={reach:F1} extR={zloc.m_exteriorRadius:F1}");
+                if (Verbose) Log.LogInfo($"[PT-locreach] {zloc.m_prefabName}: loaded={loaded} terrainModifiers={nMods} reach={reach:F1} extR={zloc.m_exteriorRadius:F1}");
             }
             catch (Exception e) { Log.LogWarning($"[PT] prefab modifier reach ({zloc.m_prefabName}): {e.Message}"); }
             _locReachByType[hash] = reach;
