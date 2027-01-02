@@ -787,7 +787,7 @@ namespace ProceduralTerrain
     [BepInDependency("com.bogey.voxheim", BepInDependency.DependencyFlags.SoftDependency)]
     public partial class Plugin : BaseUnityPlugin
     {
-        internal const string Version = "0.0.3";   // single source of truth — also the world version tag (see WorldVersionGuard)
+        internal const string Version = "0.0.4";   // single source of truth — also the world version tag (see WorldVersionGuard)
         internal static ManualLogSource Log = null!;
 
         // HeightGrid scale delegate. Built in BuildDelegates.
@@ -2156,12 +2156,6 @@ namespace ProceduralTerrain
             {
                 if (args.Length >= 2) Verbose = args[1] != "off";
                 args.Context?.AddString($"[PT] verbose = {(Verbose ? "on" : "off")}");
-            });
-            new Terminal.ConsoleCommand("pt_padskipbuild", "pt_padskipbuild [on|off] — EVALUATION: skip the discarded vanilla heightmap build inside pad capture (default on)", args =>
-            {
-                if (args.Length >= 2) PadModRegistry.SkipBuild = args[1] != "off";
-                args.Context?.AddString($"[PT] padskipbuild = {(PadModRegistry.SkipBuild ? "on" : "off")}");
-                Log.LogInfo($"[PT-padcap] skipbuild = {PadModRegistry.SkipBuild}");
             });
             new Terminal.ConsoleCommand("pt_loopprof", "pt_loopprof [seconds=30] [scripts] — time every Unity PlayerLoop subsystem (100% of main-thread time), spikes attributed; scripts = also per-script Update self time; results in the log", args =>
             {

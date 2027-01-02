@@ -1602,7 +1602,8 @@ public class BakeProgressUI : MonoBehaviour
     void OnGUI()
     {
         bool rollingHud = RollingBake.ShowHud && RollingBake.IsRunning;
-        if (!Plugin._bakeDownloadActive && !Plugin._bakeInProgress && !rollingHud) return;
+        var hold = LoginBakeHold.Status();
+        if (!Plugin._bakeDownloadActive && !Plugin._bakeInProgress && !rollingHud && hold == null) return;
         if (!_stylesInit)
         {
             _stylesInit = true;
@@ -1677,6 +1678,23 @@ public class BakeProgressUI : MonoBehaviour
             float barX = x + 16f, barW = w - 32f, barY = y + 76f, barH = 8f;
             GUI.DrawTexture(new Rect(barX, barY, barW, barH), _barBgTex);
             if (pct > 0f) GUI.DrawTexture(new Rect(barX, barY, barW * pct, barH), _barFillTex);
+        }
+
+        // Login/teleport hold: shown (even with the F8 panel hidden) just above where that panel sits, so the
+        // loading screen visibly moves while PT is what's keeping it up.
+        if (hold is var (hTitle, hDetail, hPct))
+        {
+            float rw = 470f, hh = 64f, pad = 14f;
+            float rx = Screen.width - rw - 12f;
+            float ry = Screen.height - 124f - 90f - hh - 8f;
+            string spin = "|/-\\".Substring((int)(Time.realtimeSinceStartup * 8f) % 4, 1);   // ASCII: the GUI font has no braille
+            GUI.Box(new Rect(rx, ry, rw, hh), GUIContent.none, _boxStyle);
+            GUI.Label(new Rect(rx + pad, ry + 6f, rw - pad, 20f), $"{spin}  PT: {hTitle}… please wait", _hudStyle);
+            GUI.Label(new Rect(rx + pad, ry + 28f, rw - pad, 20f), hDetail, _hudStyle);
+            float barX = rx + pad, barW = rw - 2f * pad, barY = ry + 52f, barH = 6f;
+            GUI.DrawTexture(new Rect(barX, barY, barW, barH), _barBgTex);
+            if (hPct > 0f) GUI.DrawTexture(new Rect(barX, barY, barW * hPct, barH), _barFillTex);
+            else if (hPct < 0f) { float t = Time.realtimeSinceStartup % 1.5f / 1.5f; GUI.DrawTexture(new Rect(barX + barW * t * 0.75f, barY, barW * 0.25f, barH), _barFillTex); }
         }
 
         // Rolling-bake debug HUD: compact corner panel. Queue depth is the "keeping up?" signal — if it climbs and

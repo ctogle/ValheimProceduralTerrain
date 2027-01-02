@@ -1,8 +1,8 @@
 # ProceduralTerrain
 
-> **Work in progress — 0.0.3 preview.** Novel terrain for the first six biomes by default. Generation, config, and bake format can still change between versions, so expect to start a new world and rebake when you upgrade. [Feedback welcome](https://discord.gg/vuHnDRqfjn).
+> **Work in progress — 0.0.4 preview.** Novel terrain for the first seven biomes by default. Generation, config, and bake format can still change between versions, so expect to start a new world and rebake when you upgrade. [Feedback welcome](https://discord.gg/vuHnDRqfjn).
 
-> **Upgrading to 0.0.3:** baking and the config files were overhauled. Delete your local `BepInEx/config/ProceduralTerrain/` configs so fresh copies regenerate, and start a new world. Rolling bake is on by default now — you can mostly ignore baking and just play.
+> **Upgrading to 0.0.4:** the bake format changed. Delete your local `BepInEx/config/ProceduralTerrain/` configs so fresh copies regenerate, and start a new world.
 
 A procedural terrain generator for Valheim, built on [Voxheim](https://thunderstore.io/c/valheim/p/Voxheim/Voxheim/). It replaces the vanilla heightmap with deterministic, fully three-dimensional voxel terrain — e.g. caves, overhangs, arches, canyons, canals — authored per biome through configurable noise profiles.
 
@@ -41,6 +41,7 @@ Generating terrain at full quality is expensive, so it can be baked to disk once
 
 - **Carve live** — defer baking and hot-reload terrain changes while tuning a world before a playthrough. This is for world authors, not a truly playable mode.
 - **Rolling bake** — baking happens in the background as you move. It's resource-intensive and may not keep up with player movement, falling back to live carving as needed. The default, because it requires no preparation and works well most of the time. Press **F8** to toggle a panel showing its progress and framerate.
+  - Logging in or teleporting holds the loading screen until the terrain around you is baked, with a progress panel (`loginbakehold`). A first visit to unbaked ground can take a minute or two.
   - The `rollingfill` setting (off by default) lets the rolling bake keep working while you're idle, filling the entire map in the background — so one long session can bake a whole world to hand off.
 - **Pre-bake** — bake the world, or a portion of it, ahead of time, for the best experience. A full world takes hours.
 

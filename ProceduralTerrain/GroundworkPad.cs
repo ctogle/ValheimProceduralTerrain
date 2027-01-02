@@ -87,13 +87,12 @@ namespace ProceduralTerrain
             static void FindPost() { if (_inCap) _tFind += Dt(); }
             static void LocPost() { if (_inCap) _tLoc += Dt(); }
             static bool _probed;
-            // EVALUATION (pt_padskipbuild): TryCapture runs a full vanilla HeightmapBuilder.Build whose only outputs are
+            // TryCapture runs a full vanilla HeightmapBuilder.Build whose only outputs are
             // base heights + corner biomes. PT keeps just the modifier list, which doesn't use them, so during OUR
             // capture skip the build and hand back placeholders nobody reads. Real fix = a modifiers-only Voxheim call (bogey).
-            internal static bool SkipBuild = true;
             static bool SkipBuildPre(HeightmapBuilder.HMBuildData data)
             {
-                if (!_inCap || !SkipBuild) return true;
+                if (!_inCap) return true;
                 int n = (data.m_width + 1) * (data.m_width + 1);   // Voxheim validates the grid size: (width+1)^2 zeros
                 data.m_baseHeights = new List<float>(new float[n]);
                 data.m_cornerBiomes = new[] { BiomeSector.Empty, BiomeSector.Empty, BiomeSector.Empty, BiomeSector.Empty };

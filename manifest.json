@@ -1,10 +1,10 @@
 {
   "name": "ProceduralTerrain",
-  "version_number": "0.0.3",
+  "version_number": "0.0.4",
   "website_url": "https://github.com/ctogle/ValheimProceduralTerrain",
   "description": "Procedural terrain system for the voxel inclined.",
   "dependencies": [
     "denikson-BepInExPack_Valheim-5.4.2333",
-    "Voxheim-Voxheim-0.1.8"
+    "Voxheim-Voxheim-0.1.11"
   ]
 }

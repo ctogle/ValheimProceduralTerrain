@@ -20,6 +20,10 @@ namespace ProceduralTerrain
         internal BakeHold(string tag, float timeoutSec) { _tag = tag; _timeoutSec = timeoutSec; }
         internal bool Contains(int ox, int oz) => _armed && !_released && _set.Contains((ox, oz));
         internal bool Released => _released;
+        internal bool Waiting => _armed && !_released;
+        internal int Total => _set.Count;
+        internal int BakedCount => _set.Count - Missing();
+        internal float HeldSec => Time.realtimeSinceStartup - _t0;
         internal IReadOnlyCollection<Vector2s> Zones => _zones;
         readonly List<Vector2s> _zones = new();
         internal void Reset() { _armed = false; _released = false; _set.Clear(); }
@@ -75,7 +79,7 @@ namespace ProceduralTerrain
     // spawn result. One-shot per session.
     internal static class LoginBakeHold
     {
-        internal static bool  Enabled    = false;   // client.cfg loginbakehold (also switches the teleport arrival hold)
+        internal static bool  Enabled    = true;    // client.cfg loginbakehold (also switches the teleport arrival hold)
         // Hold radius = Voxheim's own skin radius (zones, Chebyshev): every zone it will load full-res must be baked,
         // or the unbaked ring gets carved live on the main thread after release (the 59 s teleport disconnect).
         // Read from Voxheim, never configured separately here.
@@ -90,6 +94,20 @@ namespace ProceduralTerrain
             }
         }
         static readonly BakeHold _hold = new("loginhold", 180f);   // never lock the player out
+
+        // F8-panel status while a login/teleport hold keeps the loading screen up; null when nothing is held.
+        // (title, detail, progress 0..1 or -1 for indeterminate)
+        internal static (string title, string detail, float pct)? Status()
+        {
+            if (Enabled && _hold.Waiting && Player.m_localPlayer == null)
+                return Bake("Baking terrain around you", _hold);
+            return ArrivalBakeHold.Status();
+        }
+        internal static (string, string, float) Bake(string title, BakeHold h)
+        {
+            int n = h.Total, b = h.BakedCount;
+            return (title, $"{b}/{n} zones  ·  {Plugin.FmtMMSS(h.HeldSec)}", n > 0 ? (float)b / n : 0f);
+        }
 
         // True while zone (ox,oz) must not spawn yet. Main thread (SpawnZone prefix). Covers the teleport hold too.
         internal static bool Holds(int ox, int oz) => (Holding() && _hold.Contains(ox, oz)) || ArrivalBakeHold.Holds(ox, oz);
@@ -115,6 +133,14 @@ namespace ProceduralTerrain
         static Vector3 _target;
 
         internal static bool Holds(int ox, int oz) => _active && _hold.Contains(ox, oz);
+
+        internal static (string, string, float)? Status()
+        {
+            if (!_active) return null;
+            if (_hold.Waiting) return LoginBakeHold.Bake("Baking terrain at your destination", _hold);
+            if (!_skinDone && _skinT0 >= 0f) return ("Preparing terrain", Plugin.FmtMMSS(Time.realtimeSinceStartup - _skinT0), -1f);
+            return null;
+        }
 
         // True while the teleport to target must wait. Main thread.
         internal static bool Holding(Vector3 target)

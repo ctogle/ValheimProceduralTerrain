@@ -32,11 +32,12 @@ namespace ProceduralTerrain
         {
             _promptShown = false;
             _awaitingAnswer = false;
-            if (!existing) { _pending = Action.Stamp; return; }   // fresh world → tag it
+            if (!existing) { Plugin.Log.LogInfo("[PT-guard] world loaded: new world"); _pending = Action.Stamp; return; }   // fresh world → tag it
 
             var zs = ZoneSystem.instance;
             string ver = "";
             if (zs != null) zs.GetGlobalKey(Key, out ver);
+            Plugin.Log.LogInfo($"[PT-guard] world loaded: existing={existing} tag='{ver}' installed=v{Plugin.Version} dedicated={ZNet.instance?.IsDedicated()} popup={UnifiedPopup.IsAvailable()}");
             if (ver == Plugin.Version) { _pending = Action.None; return; }   // tag matches installed → fine
 
             _worldVer = ver ?? "";
@@ -63,18 +64,16 @@ namespace ProceduralTerrain
                 case Action.Prompt:
                     if (_promptShown) return;
                     if (ZoneSystem.instance == null) return;
-                    if (!UnifiedPopup.IsAvailable())   // GUI not up yet (or headless/dedicated — no way to prompt)
+                    if (ZNet.instance != null && ZNet.instance.IsDedicated())
                     {
-                        if (ZNet.instance != null && ZNet.instance.IsDedicated())
-                        {
-                            // no interactive user to confirm — don't silently convert; log loudly and stamp so a
-                            // deliberate server setup proceeds, but leave a trail.
-                            Plugin.Log.LogWarning($"[PT-guard] DEDICATED: world tag '{_worldVer}' != installed v{Plugin.Version} and no popup available — proceeding and re-stamping. Verify this is intended.");
-                            _awaitingAnswer = false;
-                            Stamp();
-                        }
-                        return;   // client GUI not ready yet → try again next frame (spawn stays held)
+                        // headless: UnifiedPopup exists but nobody can answer it → don't prompt; log loudly and stamp
+                        // so a deliberate server setup proceeds, but leave a trail.
+                        Plugin.Log.LogWarning($"[PT-guard] DEDICATED: world tag '{_worldVer}' != installed v{Plugin.Version} and no one to confirm — proceeding and re-stamping. Verify this is intended.");
+                        _awaitingAnswer = false;
+                        Stamp();
+                        return;
                     }
+                    if (!UnifiedPopup.IsAvailable()) return;   // client GUI not ready yet → try again next frame (spawn stays held)
                     _promptShown = true;
                     string installed = Plugin.Version;
                     string text = string.IsNullOrEmpty(_worldVer)
